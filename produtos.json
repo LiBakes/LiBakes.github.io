@@ -1,12 +1,12 @@
 {
   "loja": {
     "nome": "Li Bakes",
-    "lema": "Doçaria feita em casa, entregue ao domingo.",
-    "sobre": "Faço tudo de raiz, em quantidades pequenas, com manteiga a sério e sem pressa. Há uma fornada por semana, entregue ao domingo, para que nada chegue a ninguém com mais de um dia.",
+    "lema": "Doçaria feita em casa, pronta ao domingo.",
+    "sobre": "Faço tudo de raiz, em quantidades pequenas, com manteiga a sério e sem pressa. Há uma fornada por semana, para levantar ao domingo, e assim nada chega a ninguém com mais de um dia.",
     "zona": "Levantamento em Samora Correia, combinado por mensagem.",
     "localidade": "Samora Correia",
     "whatsapp": "351900000000",
-    "instagram": "https://www.instagram.com/",
+    "instagram": "",
     "facebook": "",
     "email": "",
     "semanas": 8,
@@ -79,14 +79,49 @@
     {
       "id": "p2",
       "nome": "Brownie",
-      "descricao": "Tabuleiro pequeno, cortado em 9 quadrados.",
-      "preco": 14,
+      "descricao": "De chocolate ou de Oreo, normal ou XL.",
+      "preco": 20,
       "unidade": "tabuleiro",
       "imagem": "",
       "ativo": true,
       "prazo": 0,
       "alergenios": "glúten, ovo, leite, soja",
-      "conservacao": "3 a 4 dias em caixa fechada, fora do frigorífico"
+      "conservacao": "3 a 4 dias em caixa fechada, fora do frigorífico",
+      "opcoes": "opcoes",
+      "variantes": [
+        {
+          "id": "v1",
+          "nome": "Brownie de chocolate",
+          "descricao": "Tabuleiro pequeno, cortado em 9 quadrados.",
+          "preco": "",
+          "imagem": "",
+          "ativo": true
+        },
+        {
+          "id": "v3",
+          "nome": "Brownie de Oreo",
+          "descricao": "Tabuleiro pequeno, cortado em 9 quadrados.",
+          "preco": "",
+          "imagem": "",
+          "ativo": true
+        },
+        {
+          "id": "v2",
+          "nome": "Brownie XL de chocolate",
+          "descricao": "",
+          "preco": 30,
+          "imagem": "",
+          "ativo": true
+        },
+        {
+          "id": "v4",
+          "nome": "Brownie XL de Oreo",
+          "descricao": "",
+          "preco": 30,
+          "imagem": "",
+          "ativo": true
+        }
+      ]
     },
     {
       "id": "p3",
@@ -136,6 +171,18 @@
       "prazo": 0,
       "alergenios": "glúten, ovo, leite",
       "conservacao": "Sempre no frigorífico, até 3 dias"
+    },
+    {
+      "id": "p7",
+      "nome": "Bolo de aniversário",
+      "descricao": "",
+      "preco": 50,
+      "unidade": "bolo",
+      "imagem": "",
+      "alergenios": "",
+      "ativo": true,
+      "prazo": 0,
+      "conservacao": ""
     }
   ],
   "perguntas": [

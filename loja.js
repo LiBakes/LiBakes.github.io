@@ -8,9 +8,9 @@
 var PADRAO = {
   loja: {
     nome: "Li Bakes",
-    lema: "Doçaria feita em casa, entregue ao domingo.",
-    sobre: "Faço tudo de raiz, em quantidades pequenas, com manteiga a sério e sem pressa. Há uma fornada por semana, entregue ao domingo, para que nada chegue a ninguém com mais de um dia.",
-    zona: "Entrega em Samora Correia, Benavente e arredores, combinada por mensagem.",
+    lema: "Doçaria feita em casa, pronta ao domingo.",
+    sobre: "Faço tudo de raiz, em quantidades pequenas, com manteiga a sério e sem pressa. Há uma fornada por semana, para levantar ao domingo, e assim nada chega a ninguém com mais de um dia.",
+    zona: "Levantamento em Samora Correia, combinado por mensagem.",
     localidade: "Samora Correia",
     whatsapp: "351900000000",
     instagram: "", facebook: "", email: "",
@@ -18,11 +18,12 @@ var PADRAO = {
     diasBloqueados: [], diasCheios: [],
     levantamento: true, entrega: false, moradaLevantamento: "", taxaEntrega: 0, entregaGratisAcima: 0,
     minimoEncomenda: 0,
-    pagamentos: "MB WAY, transferência ou numerário na entrega",
+    pagamentos: "MB WAY, transferência ou numerário no levantamento",
     nif: "", livroReclamacoes: "",
     endpoint: "", pin: "", moeda: "EUR"
   },
   produtos: [],
+  galeria: [],
   perguntas: [],
   testemunhos: []
 };
@@ -31,6 +32,10 @@ var CHAVE_CFG = "libakes-config-v2";
 var CHAVE_ENC = "libakes-encomendas-v2";
 var CHAVE_CAR = "libakes-carrinho-v2";
 var CHAVE_PIN = "libakes-pin-ok";
+var CHAVE_LOJA = "libakes-equipamento-da-loja";
+var CHAVE_GITHUB = "libakes-github";   /* chave de acesso: so neste navegador, nunca dentro de CFG */
+var CHAVE_ENVIO = "libakes-envio";     /* publicacao enviada, a espera que o site mude */
+var PREVISUALIZACAO = false;           /* true so na copia de um ficheiro, que nao publica nada */
 
 var CFG = JSON.parse(JSON.stringify(PADRAO));
 var ENCOMENDAS = [];
@@ -43,8 +48,10 @@ var ultimaEncomenda = null;
 var abaGestao = "encomendas";
 var semanaFolha = null;
 var porPublicar = false;
-var focoAnterior = null;
-var semJson = false;
+var pilha = [];              /* dialogos abertos, do mais antigo para o mais recente */
+var falhaCarregar = "";      /* "" | "disco" | "rede" | "conteudo" */
+var basePublicada = null;    /* impressao do produtos.json em que as alteracoes locais assentam */
+var divergiu = false;        /* o site publicado mudou entretanto */
 
 /* --------------------------------------------------------- 2. utilitarios */
 function $(s, raiz) { return (raiz || document).querySelector(s); }
@@ -53,7 +60,9 @@ function id() { return Math.random().toString(36).slice(2, 9); }
 
 function num(v) {
   if (typeof v === "number") return isFinite(v) ? v : 0;
-  var x = parseFloat(String(v == null ? "" : v).replace(/\s/g, "").replace(",", "."));
+  var s = String(v == null ? "" : v).replace(/\s/g, "");
+  if (s.indexOf(",") >= 0) s = s.replace(/\./g, "").replace(",", ".");   /* 1.234,50 */
+  var x = parseFloat(s);
   return isNaN(x) ? 0 : x;
 }
 var FORMATO_EUR = new Intl.NumberFormat("pt-PT", { style: "currency", currency: "EUR" });
@@ -68,13 +77,38 @@ function lista(v) {
   if (Array.isArray(v)) return v.filter(Boolean);
   return String(v || "").split(/[,;]/).map(function (s) { return s.trim(); }).filter(Boolean);
 }
+/* Adia uma accao ate haver uma pausa. `agora` executa ja o que estiver pendente
+   (ao sair da pagina), `cancelar` deita-o fora. */
 function adiar(fn, ms) {
-  var t = null;
-  return function () {
-    var args = arguments, ctx = this;
+  var t = null, pendente = null;
+  function f() {
+    var args = arguments;
+    pendente = function () { fn.apply(null, args); };
     clearTimeout(t);
-    t = setTimeout(function () { fn.apply(ctx, args); }, ms);
-  };
+    t = setTimeout(f.agora, ms);
+  }
+  f.agora = function () { clearTimeout(t); var p = pendente; pendente = null; if (p) p(); };
+  f.cancelar = function () { clearTimeout(t); pendente = null; };
+  return f;
+}
+
+/* Redesenhar substitui os elementos e o foco do teclado perdia-se. Guarda-se
+   como encontrar o elemento e devolve-se-lhe o foco a seguir. */
+function chaveFoco(e) {
+  if (!e || e === document.body || !e.dataset) return "";
+  if (e.id) return "#" + e.id;
+  var nomes = Object.keys(e.dataset);
+  if (!nomes.length) return "";
+  var pai = e.parentElement && e.parentElement.closest("[id]");
+  return (pai ? "#" + pai.id + " " : "") + e.tagName.toLowerCase() + nomes.map(function (n) {
+    return "[data-" + n + '="' + String(e.dataset[n]).replace(/["\\]/g, "\\$&") + '"]';
+  }).join("");
+}
+function reporFoco(chave) {
+  if (!chave || (document.activeElement && document.activeElement !== document.body)) return;
+  var e = $(chave);
+  if (e && e.disabled && e.dataset.menos) e = e.parentElement.querySelector("[data-mais]");
+  if (e && !e.disabled) e.focus({ preventScroll: true });
 }
 
 /* datas ------------------------------------------------------------------ */
@@ -90,10 +124,18 @@ function iso(d) {
 function deIso(s) { var p = String(s).split("-"); return new Date(+p[0], +p[1] - 1, +p[2]); }
 function maisDias(d, n) { var x = new Date(d.getTime()); x.setDate(x.getDate() + n); return x; }
 function hojeZero() { var h = new Date(); return new Date(h.getFullYear(), h.getMonth(), h.getDate()); }
+var MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro",
+  "outubro", "novembro", "dezembro"];
+/* Escritas a mao: a forma curta do navegador varia ("27/09", "27 set", "27 de set."). */
 function porExtenso(d, comAno) {
-  return d.toLocaleDateString("pt-PT", { weekday: "long", day: "numeric", month: "long", year: comAno ? "numeric" : undefined });
+  if (isNaN(d)) return "data por indicar";
+  return DIAS[d.getDay()] + ", " + d.getDate() + " de " + MESES[d.getMonth()] + (comAno ? " de " + d.getFullYear() : "");
 }
-function curta(d) { return d.toLocaleDateString("pt-PT", { day: "numeric", month: "short" }).replace(".", ""); }
+function curta(d) { return isNaN(d) ? "?" : d.getDate() + " " + MESES[d.getMonth()].slice(0, 3); }
+/* As frases comecam por maiuscula; os dias e os meses, a meio delas, nao. */
+function maius(s) { s = String(s == null ? "" : s); return s.charAt(0).toUpperCase() + s.slice(1); }
+function noDiaExtenso(d) { return (masculino(d.getDay()) ? "no " : "na ") + porExtenso(d); }
+function dataValida(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s || "")) && !isNaN(deIso(s)); }
 function diasEntre(a, b) { return Math.round((b - a) / 86400000); }
 
 function diaEntrega() { var d = Math.round(num(CFG.loja.diaEntrega)); return d >= 0 && d <= 6 ? d : 0; }
@@ -125,6 +167,14 @@ function datasAbertas() {
 function estaCheia(chave) { return (CFG.loja.diasCheios || []).indexOf(chave) >= 0; }
 function datasSelecionaveis() { return datasAbertas().filter(function (d) { return !estaCheia(iso(d)); }); }
 
+/* Garante que a data escolhida ainda aceita encomendas. Corre antes de desenhar
+   e outra vez ao enviar, porque a pagina pode ficar aberta para la do fecho. */
+function acertarData() {
+  var validas = datasSelecionaveis().map(iso);
+  if (validas.indexOf(dataEscolhida) < 0) dataEscolhida = validas[0] || null;
+  return dataEscolhida;
+}
+
 /* prazo minimo de cada produto -------------------------------------------- */
 function prazoProduto(p) { return Math.max(0, Math.round(num(p.prazo))); }
 function servePara(p, chave) {
@@ -136,27 +186,65 @@ function servePara(p, chave) {
 /* ------------------------------------------------------ 3. carregar/guardar */
 function aplicar(cfg) {
   var l = Object.assign({}, PADRAO.loja, (cfg && cfg.loja) || {});
+  function comId(o, usados) {
+    /* um produto juntado a mao, ou por um CMS, pode vir sem id */
+    var base = String(o.id || limpaNome(o.nome)), novo = base, n = 2;
+    while (usados[novo]) novo = base + "-" + n++;
+    usados[novo] = true;
+    o.id = novo;
+    return o;
+  }
+  var idsProdutos = {};
   CFG = {
     loja: l,
-    produtos: (cfg && Array.isArray(cfg.produtos) ? cfg.produtos : PADRAO.produtos).filter(function (p) { return p && p.id; }),
+    produtos: (cfg && Array.isArray(cfg.produtos) ? cfg.produtos : PADRAO.produtos)
+      .filter(function (p) { return p && (p.id || p.nome); })
+      .map(function (p) {
+        comId(p, idsProdutos);
+        if (Array.isArray(p.variantes)) {
+          var idsSabores = {};
+          p.variantes = p.variantes.filter(function (v) { return v && (v.id || v.nome); })
+            .map(function (v) { return comId(v, idsSabores); });
+        }
+        return p;
+      }),
+    galeria: (cfg && Array.isArray(cfg.galeria) ? cfg.galeria : [])
+      .filter(function (g) { return g && g.imagem; })
+      .map(function (g) { g.id = String(g.id || id()); return g; }),
     perguntas: (cfg && Array.isArray(cfg.perguntas)) ? cfg.perguntas : [],
     testemunhos: (cfg && Array.isArray(cfg.testemunhos)) ? cfg.testemunhos : []
   };
 }
 function paraPublicar() {
-  return { loja: CFG.loja, produtos: CFG.produtos, perguntas: CFG.perguntas, testemunhos: CFG.testemunhos };
+  var c = { loja: CFG.loja, produtos: CFG.produtos, perguntas: CFG.perguntas, testemunhos: CFG.testemunhos };
+  /* vazia nao vai: um produtos.json de antes da galeria continua a ser reconhecido como igual */
+  if (CFG.galeria.length) c.galeria = CFG.galeria;
+  return c;
 }
 function guardar(chave, valor) {
   try { localStorage.setItem(chave, JSON.stringify(valor)); return true; }
   catch (e) { return false; }
 }
 var escreverCfg = adiar(function () {
-  if (!guardar(CHAVE_CFG, { alterado: true, dados: CFG })) {
+  if (!guardar(CHAVE_CFG, { alterado: true, dados: CFG, base: basePublicada })) {
     avisar("Não consegui guardar: o armazenamento do navegador está cheio. Publique e retire fotografias pesadas.");
   }
 }, 350);
-function guardarCfg() { porPublicar = true; escreverCfg(); }
-function guardarEnc() { guardar(CHAVE_ENC, ENCOMENDAS); }
+function guardarCfg() { porPublicar = true; escreverCfg(); mostrarBotoesPublicar(); }
+/* Uma encomenda que nao ficou gravada nao pode passar por registada. */
+function guardarEnc() {
+  if (guardar(CHAVE_ENC, ENCOMENDAS)) return true;
+  avisar("ATENÇÃO: a encomenda não ficou guardada, a memória deste navegador está cheia. " +
+    "Em Definições, publique as fotografias e descarte as alterações locais.");
+  return false;
+}
+function registarEncomenda(e) {
+  if (ENCOMENDAS.some(function (x) { return x.id === e.id; })) { avisar("Esta encomenda já estava registada."); return false; }
+  ENCOMENDAS.push(e);
+  if (!guardarEnc()) { ENCOMENDAS.pop(); return false; }
+  avisar("Encomenda registada.");
+  return true;
+}
 var guardarCarrinho = adiar(function () {
   guardar(CHAVE_CAR, { itens: carrinho, data: dataEscolhida, modo: modoEntrega });
 }, 250);
@@ -173,19 +261,50 @@ function arrancar() {
   function pronto() {
     modoEntrega = modoPermitido(modoEntrega);
     desenharSite();
-    ligarRevelacao();
     if (location.hash === "#gestao") abrirGestao();
     else verLigacaoTalao();
   }
-  if (local && local.alterado && local.dados) { aplicar(local.dados); porPublicar = true; return pronto(); }
-  fetch("produtos.json", { cache: "no-store" })
-    .then(function (r) { if (!r.ok) throw new Error("sem ficheiro"); return r.json(); })
-    .then(function (j) { aplicar(j); pronto(); })
-    .catch(function () {
-      semJson = !(local && local.dados);
-      aplicar(local && local.dados ? local.dados : PADRAO);
-      pronto();
-    });
+  var temLocal = !!(local && local.alterado && local.dados);
+  if (temLocal) {
+    aplicar(local.dados); porPublicar = true; basePublicada = local.base || null;
+    pronto();
+  }
+  lerPublicado().then(function (j) {
+    if (!temLocal) { esquecerEnvio(); basePublicada = impressao(j); aplicar(j); pronto(); return; }
+    /* ha alteracoes neste equipamento: ja estao publicadas? mudou alguma coisa entretanto? */
+    if (igualAoPublicado(j)) { esquecerEnvio(); largarLocais(j); return; }
+    var env = envioPendente();
+    if (env && impressao(j) === env.marca) { envioConcluido(j); return; }
+    if (env && impressao(j) === basePublicada && Date.now() - env.quando < PRAZO_ESPERA) { esperarSite(env.marca, env.quando); return; }
+    divergiu = !!basePublicada && impressao(j) !== basePublicada;
+    if (divergiu) desenharFaixaLocal();
+  }).catch(function (e) {
+    if (temLocal) return;
+    falhaCarregar = location.protocol === "file:" ? "disco" : e instanceof SyntaxError ? "conteudo" : "rede";
+    console.error(falhaCarregar === "conteudo" ? "O produtos.json tem um erro de escrita:" : "Não abriu:", e);
+    aplicar(PADRAO);
+    pronto();
+  });
+}
+
+function lerPublicado() {
+  return fetch("produtos.json", { cache: "no-cache" }).then(function (r) {
+    if (!r.ok) throw new Error("produtos.json: " + r.status);
+    return r.json();
+  });
+}
+function impressao(o) { return hashCurto(JSON.stringify(o)); }
+function igualAoPublicado(j) {
+  var p = JSON.stringify(j);
+  return p === JSON.stringify(prepararPacote().copia) || p === JSON.stringify(paraPublicar());
+}
+/* O site publico ja tem tudo: deixa de fazer sentido uma versao so deste equipamento. */
+function largarLocais(j) {
+  escreverCfg.cancelar();
+  try { localStorage.removeItem(CHAVE_CFG); } catch (e) {}
+  porPublicar = false; divergiu = false; basePublicada = impressao(j);
+  aplicar(j); desenharSite();
+  if ($("#painel-gestao").classList.contains("aberto")) desenharGestao();
 }
 
 /* Formas de recolha activas. A loja pode ter so levantamento, so entrega
@@ -210,6 +329,19 @@ function variantes(p) { return (p.variantes || []).filter(function (v) { return 
 function precoVar(p, v) {
   return v.preco === "" || v.preco === null || v.preco === undefined ? num(p.preco) : num(v.preco);
 }
+/* O que o cliente escolhe num produto: sabores (cookies), tamanhos, ou as duas
+   coisas juntas, a que se chama opcoes (brownie). */
+var PALAVRAS = {
+  sabores: { um: "sabor", varios: "sabores", de: "do ", deste: "deste ", o: "o ", este: "este ", novo: "Novo " },
+  tamanhos: { um: "tamanho", varios: "tamanhos", de: "do ", deste: "deste ", o: "o ", este: "este ", novo: "Novo " },
+  opcoes: { um: "opção", varios: "opções", de: "da ", deste: "desta ", o: "a ", este: "esta ", novo: "Nova " }
+};
+function palavras(p) { return PALAVRAS[p.opcoes] || PALAVRAS.sabores; }
+/* "Cookies · Arando", mas "Brownie XL" e nao "Brownie · Brownie XL" */
+function nomeCompleto(p, v, meio) {
+  var n = String(v.nome || ""), base = String(p.nome || "");
+  return base && (n + " ").toLowerCase().indexOf(base.toLowerCase() + " ") === 0 ? n : base + (meio || " · ") + n;
+}
 function faixaPreco(p) {
   var vs = variantes(p);
   if (!vs.length) return { min: num(p.preco), varios: false };
@@ -220,19 +352,21 @@ function faixaPreco(p) {
 
 function desenharSite() {
   var L = CFG.loja;
+  acertarData();
   document.title = L.nome + " · Doçaria caseira" + (L.localidade ? " em " + L.localidade : "") + ", por encomenda";
-  $("#nav-nome").textContent = L.nome;
-  $("#rodape-nome").textContent = L.nome;
+  /* o "Li" ja esta desenhado no monograma, ao lado: escreve-se so o resto do nome */
+  var resto = String(L.nome).replace(/^li\s+/i, "");
+  $("#nav-nome").textContent = resto;
+  $("#rodape-nome").textContent = resto;
   $("#lema").textContent = L.lema || "";
-  $("#assinatura").textContent = [L.localidade, palavraRecolha() + " " + aoDia(diaEntrega())].filter(Boolean).join(" · ");
+  $("#assinatura").textContent = palavraRecolha(true) + " " + aoDia(diaEntrega()) + (L.localidade ? ", em " + L.localidade : "");
   $("#sobre-texto").textContent = L.sobre || "";
   $("#sobre-titulo").textContent = "Feito de raiz, sem pressa";
   $("#rodape-entrega").textContent = L.zona || "";
   $("#nota-produtos").textContent = "Os preços são por " +
-    "peça inteira, salvo indicação em contrário. Tudo é feito na véspera da entrega.";
-  $("#nota-alergenios").innerHTML = "Todos os produtos são preparados na mesma cozinha, onde se usam " +
-    "cereais com glúten, ovos, leite e frutos de casca rija. " +
-    '<a href="#alergenios" data-acao="ver-alergenios">Informação sobre alergénios</a>.';
+    "peça inteira, salvo indicação em contrário.";
+  $("#nota-alergenios").innerHTML = "Tudo é feito na mesma cozinha, com cereais com glúten, ovos, leite, soja e " +
+    "frutos de casca rija. " + '<a href="#alergenios" data-acao="ver-alergenios">Ver os alergénios de cada produto</a>.';
 
   $("#passo-1").textContent = "Escolhe o que quer e " + artigoDia(diaEntrega()) + " em que prefere " +
     (haEntrega() ? "receber" : "levantar") + ". Pode encomendar com semanas de antecedência.";
@@ -247,7 +381,7 @@ function desenharSite() {
   desenharRedes();
   desenharLegal();
   desenharProdutos();
-  desenharVitrine();
+  desenharGaleria();
   desenharDatas();
   desenharOpcoesEntrega();
   desenharResumo();
@@ -255,12 +389,26 @@ function desenharSite() {
   desenharPerguntas();
   desenharTestemunhos();
   dadosEstruturados();
+  desenharFaixaLocal();
+}
+
+/* Quem gere a loja ve aqui a sua versao, nao a do publico. Sem este aviso
+   parecia que o site ja tinha mudado. */
+function desenharFaixaLocal() {
+  var f = $("#faixa-local");
+  f.hidden = !porPublicar;
+  if (!porPublicar) return;
+  f.innerHTML = '<div class="envolve"><span>' + (divergiu
+    ? "Tem alterações por publicar neste equipamento, e o site público mudou entretanto."
+    : "Está a ver alterações por publicar, guardadas só neste equipamento.") + "</span>" +
+    '<button type="button" data-acao="abrir-gestao">Abrir a gestão</button>' +
+    '<button type="button" data-acao="descartar-local">Voltar à versão publicada</button></div>';
 }
 
 function desenharPilares() {
   var L = CFG.loja;
   var pilares = [
-    ["Uma fornada por semana", "Tudo é feito de raiz na véspera da entrega, em quantidades pequenas."],
+    ["Uma fornada por semana", "Tudo é feito de raiz na véspera, em quantidades pequenas."],
     ["Só por encomenda", "Nada fica em montra à espera de comprador. Faz-se o que foi pedido."],
     [palavraRecolha(true) + " " + aoDia(diaEntrega()), L.zona || ""]
   ];
@@ -278,19 +426,28 @@ function telefoneVisivel(w) {
   if (s.indexOf("351") === 0) s = s.slice(3);
   return s.replace(/(\d{3})(?=\d)/g, "$1 ").trim();
 }
+/* 912 345 678, 00351 912..., +351 912... : tudo da 351912345678 */
+function numeroCompleto(n) {
+  var s = String(n || "").replace(/\D/g, "").replace(/^00/, "");
+  return /^[29]\d{8}$/.test(s) ? "351" + s : s;
+}
 function temWhatsapp() {
-  var w = String(CFG.loja.whatsapp || "").replace(/\D/g, "");
-  return w && w !== "351900000000" ? w : "";
+  var w = numeroCompleto(CFG.loja.whatsapp);
+  return w.length >= 11 && w !== "351900000000" ? w : "";
+}
+/* So o endereco da rede social, sem a pagina da loja, nao serve a ninguem. */
+function paginaPropria(url) {
+  return /^https?:\/\/[^\/]+\/[^\/?#]/i.test(String(url || "").trim()) ? String(url).trim() : "";
 }
 function desenharRedes() {
   var L = CFG.loja, h = "";
-  if (L.instagram) h += rede(L.instagram, "Instagram", "s-instagram");
-  if (L.facebook) h += rede(L.facebook, "Facebook", "s-facebook");
+  if (paginaPropria(L.instagram)) h += rede(paginaPropria(L.instagram), "Instagram", "s-instagram");
+  if (paginaPropria(L.facebook)) h += rede(paginaPropria(L.facebook), "Facebook", "s-facebook");
   if (temWhatsapp()) h += rede("https://wa.me/" + temWhatsapp(), "WhatsApp", "s-whatsapp");
   if (L.email) h += rede("mailto:" + L.email, "Email", "s-email");
   $("#redes").innerHTML = h;
   var contactos = [];
-  if (temWhatsapp()) contactos.push(telefoneVisivel(L.whatsapp));
+  if (temWhatsapp()) contactos.push(telefoneVisivel(temWhatsapp()));
   if (L.email) contactos.push(L.email);
   $("#rodape-contacto").textContent = contactos.join("  ·  ");
 }
@@ -307,31 +464,30 @@ function desenharLegal() {
 }
 
 function desenharFaixa() {
-  var abertas = datasAbertas(), alvo = $("#faixa-fornada");
-  if (!abertas.length) {
-    alvo.innerHTML = '<span class="conta">Encomendas temporariamente fechadas. Escreva-me pelas redes sociais.</span>';
+  var abertas = datasAbertas(), livres = datasSelecionaveis(), alvo = $("#faixa-fornada");
+  if (!livres.length) {
+    alvo.innerHTML = '<span class="conta">' + (abertas.length ? "As próximas fornadas estão completas."
+      : "Encomendas temporariamente fechadas.") + "</span>";
     return;
   }
-  var proxima = abertas[0], q = fecho(proxima);
-  var cheia = estaCheia(iso(proxima));
-  var restam = Math.ceil((q - new Date()) / 3600000);
-  var contagem = cheia ? "fornada completa"
-    : restam <= 24 ? "faltam " + Math.max(1, restam) + (restam === 1 ? " hora" : " horas")
-      : "faltam " + Math.ceil(restam / 24) + " dias";
+  var proxima = livres[0], q = fecho(proxima), saltou = iso(proxima) !== iso(abertas[0]);
+  var horas = Math.ceil((q - new Date()) / 3600000), dias = Math.floor(horas / 24);
+  var contagem = horas <= 1 ? "última hora" : horas < 48 ? "faltam " + horas + " horas" : "faltam " + dias + " dias";
   alvo.innerHTML =
-    '<div class="peca"><span class="chave">Próxima fornada</span><b>' + esc(porExtenso(proxima)) + "</b></div>" +
+    '<div class="peca"><span class="chave">' + (saltou ? "Próxima fornada com vagas" : "Próxima fornada") +
+    "</span><b>" + esc(maius(porExtenso(proxima))) + "</b></div>" +
     '<div class="peca"><span class="chave">Encomendas até</span><span class="conta">' +
-    esc(porExtenso(q)) + ", " + horaFecho() + "h59 <b class='urgente' style='font-size:13px'>(" + contagem + ")</b></span></div>";
+    esc(maius(porExtenso(q))) + ", " + horaFecho() + 'h59 <span class="urgente">(' + contagem + ")</span></span></div>";
 }
 
 function qtdProduto(p) {
-  var t = carrinho[p.id] || 0;
+  var t = 0;
   variantes(p).forEach(function (v) { t += carrinho[p.id + "|" + v.id] || 0; });
   return t;
 }
 function marcas(o) {
-  return (o.novo ? '<span class="etiqueta nova">nova fornada</span>' : "") +
-    (o.destaque ? '<span class="etiqueta dest">mais pedido</span>' : "");
+  return (o.novo ? '<span class="etiqueta nova">Nova fornada</span>' : "") +
+    (o.destaque ? '<span class="etiqueta dest">Mais pedido</span>' : "");
 }
 function caixaFoto(o, classe, alt) {
   var h = '<div class="' + classe + (o.imagem ? '" data-lupa="' + esc(o.imagem) + '" title="Ver maior' : "") + '">';
@@ -342,38 +498,40 @@ function caixaFoto(o, classe, alt) {
   }
   return h + "</div>";
 }
-function passo(chave, permitido) {
+function passo(chave, permitido, nome) {
   var q = carrinho[chave] || 0;
   return '<div class="passo' + (q ? "" : " zero") + '">' +
-    '<button type="button" data-menos="' + chave + '" aria-label="Menos"' + (q ? "" : " disabled") + ">&minus;</button>" +
+    '<button type="button" data-menos="' + chave + '" aria-label="Menos ' + esc(nome) + '"' + (q ? "" : " disabled") + ">&minus;</button>" +
     "<b>" + q + "</b>" +
-    '<button type="button" data-mais="' + chave + '" aria-label="Mais"' + (permitido ? "" : " disabled") + ">+</button></div>";
+    '<button type="button" data-mais="' + chave + '" aria-label="Mais ' + esc(nome) + '"' + (permitido ? "" : " disabled") + ">+</button></div>";
 }
 
 function desenharProdutos() {
-  var lista = ativos();
-  if (!lista.length) {
-    $("#lista-produtos").innerHTML = '<p class="mini">' + (semJson
-      ? "Não consegui ler o ficheiro produtos.json. A abrir o site directamente do disco isto é normal: " +
-        "os navegadores bloqueiam a leitura de ficheiros locais. Publique no GitHub, ou use um servidor local, " +
-        "e a montra aparece."
-      : "Ainda não há produtos publicados.") + "</p>";
+  var produtos = ativos();
+  if (!produtos.length) {
+    $("#lista-produtos").innerHTML = "<p>" + (
+      falhaCarregar === "disco" ? "Os navegadores não deixam ler o produtos.json quando o site é aberto diretamente do disco. " +
+        "No endereço publicado a montra aparece."
+      : falhaCarregar ? "Não consegui abrir a montra. Verifique a ligação à internet e tente outra vez."
+      : "Ainda não há produtos publicados.") + "</p>" +
+      (falhaCarregar === "rede" || falhaCarregar === "conteudo"
+        ? '<button type="button" class="ver" data-acao="recarregar">Tentar outra vez</button>' : "");
     return;
   }
-  var comFotos = lista.some(function (p) {
+  var comFotos = produtos.some(function (p) {
     return p.imagem || variantes(p).some(function (v) { return v.imagem; });
   });
   $("#lista-produtos").className = "lista" + (comFotos ? "" : " sem-fotos");
-  $("#lista-produtos").innerHTML = lista.map(function (p) {
+  $("#lista-produtos").innerHTML = produtos.map(function (p) {
     var vs = variantes(p), pr = faixaPreco(p), q = qtdProduto(p), aberto = !!abertos[p.id];
     var disponivel = p.esgotado !== true && servePara(p, dataEscolhida);
-    var h = '<div class="produto' + (aberto ? " aberto" : "") + (disponivel ? "" : " indisponivel") + '">' +
+    var h = '<div class="produto' + (vs.length ? " com-sabores" : "") + (aberto ? " aberto" : "") + (disponivel ? "" : " indisponivel") + '">' +
       '<div class="item">' + (comFotos ? caixaFoto(p, "foto") : "") +
       '<div class="item-txt"><h3><button type="button" data-ficha="' + p.id +
       '" title="Ver ficha, ingredientes e alergénios">' + esc(p.nome) + "</button>" +
       marcas(p) + (prazoProduto(p) ? '<span class="etiqueta prazo">' + prazoProduto(p) + " dias de aviso</span>" : "") + "</h3>" +
       (p.descricao ? "<p>" + esc(p.descricao) + "</p>" : "") + "</div>" +
-      '<div class="item-dir"><div class="preco">' + (pr.varios ? "<small>desde </small>" : "") + eur(pr.min) +
+      '<div class="item-dir"><div class="preco">' + (pr.varios ? "<small>Desde </small>" : "") + eur(pr.min) +
       (p.unidade ? " <small>/ " + esc(p.unidade) + "</small>" : "") + "</div>";
     if (p.esgotado === true) {
       h += '<span class="esgotado-txt">Esgotado</span>';
@@ -381,56 +539,87 @@ function desenharProdutos() {
       h += '<span class="esgotado-txt">' + (prazoProduto(p) ? "Precisa de " + prazoProduto(p) + " dias" : "Noutra data") + "</span>";
     } else if (vs.length) {
       h += '<button type="button" class="ver" data-abrir="' + p.id + '" aria-expanded="' + (aberto ? "true" : "false") + '">' +
-        (aberto ? "Fechar" : (q ? q + (q > 1 ? " escolhidos" : " escolhido") : "Ver sabores")) + "</button>";
+        (aberto ? "Fechar" : (q ? q + (q > 1 ? " escolhidos" : " escolhido") : "Ver " + palavras(p).varios)) + "</button>";
     } else {
-      h += passo(p.id, true);
+      h += passo(p.id, true, p.nome);
     }
     h += "</div></div>";
     if (vs.length) {
-      h += '<div class="sub">' + vs.map(function (v) {
-        return '<div class="sub-linha">' +
-          (comFotos && v.imagem ? caixaFoto(v, "sub-foto", p.nome + " " + v.nome) : "") +
+      h += '<div class="sub' + (vs.length < 3 ? " poucos" : "") + '"><p class="dica-sabores"><b>' + esc(p.nome) +
+        "</b> Escolha a quantidade de cada " + palavras(p).um + ".</p>" + vs.map(function (v) {
+        return '<div class="sub-linha' + (carrinho[p.id + "|" + v.id] > 0 ? " escolhido" : "") + '">' +
+          (comFotos && v.imagem ? caixaFoto(v, "sub-foto", nomeCompleto(p, v, " ")) : "") +
           '<div class="sub-txt"><b>' + esc(v.nome) + "</b>" + marcas(v) +
           (v.descricao ? "<small>" + esc(v.descricao) + "</small>" : "") + "</div>" +
           '<div class="sub-preco">' + eur(precoVar(p, v)) + "</div>" +
-          passo(p.id + "|" + v.id, disponivel) + "</div>";
+          passo(p.id + "|" + v.id, disponivel, nomeCompleto(p, v, " ")) + "</div>";
       }).join("") + "</div>";
     }
     return h + "</div>";
   }).join("");
+  apontarSabores();
 }
-
-function desenharVitrine() {
-  var fotos = [];
-  ativos().forEach(function (p) {
-    if (p.imagem) fotos.push({ src: p.imagem, alt: p.nome });
-    variantes(p).forEach(function (v) { if (v.imagem) fotos.push({ src: v.imagem, alt: p.nome + " " + v.nome }); });
+/* No computador os cartoes abrem por baixo da linha inteira. A seta diz de que
+   produto sao, esteja ele na coluna da esquerda ou na da direita. */
+function apontarSabores() {
+  $$(".produto.aberto.com-sabores").forEach(function (e) {
+    var botao = $(".ver", e), painel = $(".sub", e);
+    if (!botao) return;
+    var b = botao.getBoundingClientRect();
+    painel.style.setProperty("--seta", Math.round(b.left + b.width / 2 - painel.getBoundingClientRect().left) + "px");
   });
-  var sec = $("#vitrine");
-  if (fotos.length < 4) { sec.hidden = true; return; }
-  sec.hidden = false;
-  $("#grelha-vitrine").innerHTML = fotos.slice(0, 12).map(function (f) {
-    return '<button type="button" data-lupa="' + esc(f.src) + '" aria-label="Ver ' + esc(f.alt) + '">' +
-      '<img src="' + esc(f.src) + '" alt="' + esc(f.alt) + '" loading="lazy" decoding="async"></button>';
+}
+window.addEventListener("resize", adiar(apontarSabores, 120));
+
+/* Galeria: primeiro as fotografias soltas que a loja juntou, depois, se a loja
+   quiser, as dos produtos. A mesma fotografia nunca aparece duas vezes. */
+var LOTE_GALERIA = 15;
+var galeriaToda = false;
+function fotosGaleria() {
+  var vistas = {}, fotos = [];
+  function junta(src, legenda) {
+    if (!src || vistas[src]) return;
+    vistas[src] = true;
+    fotos.push({ src: src, legenda: String(legenda || "").trim() });
+  }
+  CFG.galeria.forEach(function (g) { junta(g.imagem, g.legenda); });
+  if (CFG.loja.galeriaProdutos !== false) {
+    ativos().forEach(function (p) {
+      junta(p.imagem, p.nome);
+      variantes(p).forEach(function (v) { junta(v.imagem, nomeCompleto(p, v, ", ")); });
+    });
+  }
+  return fotos;
+}
+/* so com fotografias de produtos, espera por quatro: menos do que isso parece um engano */
+function galeriaVisivel(fotos) { return CFG.galeria.length > 0 || fotos.length >= 4; }
+function desenharGaleria() {
+  var fotos = fotosGaleria(), sec = $("#galeria"), mais = $("#galeria-mais");
+  sec.hidden = !galeriaVisivel(fotos);
+  $("#nav-galeria").hidden = sec.hidden;   /* sem galeria, o menu nao leva a lado nenhum */
+  var aVista = galeriaToda ? fotos : fotos.slice(0, LOTE_GALERIA);
+  $("#grelha-galeria").innerHTML = sec.hidden ? "" : aVista.map(function (f, i) {
+    return '<button type="button" data-galeria="' + i + '" aria-label="Ampliar: ' + esc(f.legenda || "fotografia " + (i + 1)) + '">' +
+      '<img src="' + esc(f.src) + '" alt="" loading="lazy" decoding="async"></button>';
   }).join("");
+  mais.hidden = aVista.length === fotos.length;
+  mais.textContent = "Ver as " + fotos.length + " fotografias";
 }
 
 function desenharDatas() {
+  acertarData();
   var abertas = datasAbertas(), alvo = $("#datas");
   if (!abertas.length) {
-    alvo.innerHTML = '<p class="mini">De momento não há datas abertas. Escreva-me pelas redes sociais.</p>';
-    dataEscolhida = null;
+    alvo.innerHTML = '<p class="mini">De momento não há datas abertas.</p>';
     return;
   }
-  var validas = datasSelecionaveis().map(iso);
-  if (!dataEscolhida || validas.indexOf(dataEscolhida) < 0) dataEscolhida = validas[0] || null;
   alvo.innerHTML = abertas.map(function (d) {
     var k = iso(d), cheia = estaCheia(k);
     return '<button type="button" class="data" data-data="' + k + '"' +
       ' aria-pressed="' + (k === dataEscolhida ? "true" : "false") + '"' + (cheia ? " disabled" : "") + ">" +
-      '<span class="semana">' + esc(d.toLocaleDateString("pt-PT", { weekday: "short" }).replace(".", "")) + "</span>" +
+      '<span class="semana">' + esc(maius(DIAS[d.getDay()].split("-")[0])) + "</span>" +
       '<span class="dia">' + esc(curta(d)) + "</span>" +
-      '<span class="fecha">' + (cheia ? "fornada cheia" : "fecha " + esc(curta(fecho(d)))) + "</span></button>";
+      '<span class="fecha">' + (cheia ? "Fornada cheia" : "Fecha a " + esc(curta(fecho(d)))) + "</span></button>";
   }).join("");
 }
 
@@ -455,16 +644,22 @@ function desenharOpcoesEntrega() {
 }
 
 /* carrinho --------------------------------------------------------------- */
+function motivoFora(p) {
+  if (p.esgotado === true) return "está esgotado";
+  if (servePara(p, dataEscolhida)) return "";
+  return prazoProduto(p) ? "precisa de " + prazoProduto(p) + " dias de aviso" : "não se faz nesta data";
+}
 function itensCarrinho() {
   var saida = [];
   ativos().forEach(function (p) {
-    if ((carrinho[p.id] || 0) > 0) {
-      saida.push({ chave: p.id, produto: p, nome: p.nome, preco: num(p.preco), qtd: carrinho[p.id], serve: servePara(p, dataEscolhida) });
+    var vs = variantes(p), fora = motivoFora(p);
+    if (!vs.length && carrinho[p.id] > 0) {
+      saida.push({ chave: p.id, produto: p, nome: p.nome, preco: num(p.preco), qtd: carrinho[p.id], fora: fora });
     }
-    variantes(p).forEach(function (v) {
+    vs.forEach(function (v) {
       var k = p.id + "|" + v.id;
-      if ((carrinho[k] || 0) > 0) {
-        saida.push({ chave: k, produto: p, nome: p.nome + " · " + v.nome, preco: precoVar(p, v), qtd: carrinho[k], serve: servePara(p, dataEscolhida) });
+      if (carrinho[k] > 0) {
+        saida.push({ chave: k, produto: p, nome: nomeCompleto(p, v), preco: precoVar(p, v), qtd: carrinho[k], fora: fora });
       }
     });
   });
@@ -486,13 +681,13 @@ function total() { return subtotal() + taxaAplicada(); }
 function desenharResumo() {
   var itens = itensCarrinho(), L = CFG.loja, h = "<h3>A sua encomenda</h3>";
   if (!itens.length) {
-    h += '<p class="vazio-resumo">Ainda não escolheu nada. Use o mais junto a cada produto.</p>';
+    h += '<p class="vazio-resumo">Ainda não escolheu nada. Use o botão + junto a cada produto.</p>';
   } else {
     h += "<ul>" + itens.map(function (i) {
-      return "<li><span>" + i.qtd + " &times; " + esc(i.nome) +
-        (i.serve ? "" : '<br><small style="color:var(--tijolo)">precisa de ' + prazoProduto(i.produto) + " dias de aviso</small>") +
-        "</span><b>" + eur(i.preco * i.qtd) + "</b></li>";
-    }).join("") + "</ul>";
+      return "<li><span>" + esc(i.nome) + (i.fora ? '<small class="fora">' + esc(maius(i.fora)) + "</small>" : "") +
+        "</span>" + passo(i.chave, !i.fora, i.nome) + "<b>" + eur(i.preco * i.qtd) + "</b></li>";
+    }).join("") + "</ul>" +
+      '<button type="button" class="esvaziar" data-acao="esvaziar">Esvaziar</button>';
     if (taxaAplicada() > 0) {
       h += '<div class="linha-extra"><span>Entrega</span><span>' + eur(taxaAplicada()) + "</span></div>";
     } else if (modoEntrega === "entrega" && num(L.taxaEntrega) > 0) {
@@ -500,16 +695,20 @@ function desenharResumo() {
     }
   }
   var d = dataEscolhida ? deIso(dataEscolhida) : null;
-  h += '<div class="total"><span>' + (d ? palavraRecolha(true) + " " + esc(porExtenso(d)) : "Escolha a data") +
+  h += '<div class="total"><span>' + (d ? palavraRecolha(true) + " " + esc(noDiaExtenso(d)) : "Escolha a data") +
     "</span><b>" + eur(total()) + "</b></div>";
   var minimo = num(L.minimoEncomenda);
   if (minimo > 0 && subtotal() > 0 && subtotal() < minimo) {
     h += '<p class="mini" style="margin-top:8px;color:var(--tijolo)">Encomenda mínima de ' + eur(minimo) +
       ". Faltam " + eur(minimo - subtotal()) + ".</p>";
   }
-  h += '<button type="button" class="botao" data-acao="enviar">' +
-    '<svg aria-hidden="true"><use href="#s-whatsapp"/></svg>Enviar pelo WhatsApp</button>';
-  h += '<button type="button" class="botao linha" data-acao="copiar">Copiar a encomenda</button>';
+  if (temWhatsapp()) {
+    h += '<button type="button" class="botao" data-acao="enviar">' +
+      '<svg aria-hidden="true"><use href="#s-whatsapp"/></svg>Enviar pelo WhatsApp</button>' +
+      '<button type="button" class="botao linha" data-acao="copiar">Copiar a encomenda</button>';
+  } else {
+    h += '<button type="button" class="botao" data-acao="copiar">Copiar a encomenda</button>';
+  }
   h += '<p class="erro" id="erro-form" role="alert"></p><div id="pos-envio"></div>';
   $("#resumo").innerHTML = h;
   desenharBarra();
@@ -559,7 +758,7 @@ function dadosEstruturados() {
     description: L.sobre,
     image: location.origin + location.pathname.replace(/index\.html$/, "") + "partilha.jpg",
     address: { "@type": "PostalAddress", addressLocality: L.localidade || "Samora Correia", addressCountry: "PT" },
-    areaServed: L.zona,
+    areaServed: L.localidade || "Samora Correia",
     currenciesAccepted: "EUR",
     priceRange: "€€",
     makesOffer: ativos().slice(0, 12).map(function (p) {
@@ -574,7 +773,7 @@ function dadosEstruturados() {
   };
   if (temWhatsapp()) dados.telephone = "+" + temWhatsapp();
   if (L.email) dados.email = L.email;
-  var perfis = [L.instagram, L.facebook].filter(Boolean);
+  var perfis = [paginaPropria(L.instagram), paginaPropria(L.facebook)].filter(Boolean);
   if (perfis.length) dados.sameAs = perfis;
   $("#dados-estruturados").textContent = JSON.stringify(dados);
 }
@@ -584,24 +783,36 @@ function focaveis(raiz) {
   return $$('a[href],button:not([disabled]),input:not([disabled]),select,textarea,[tabindex]:not([tabindex="-1"])', raiz)
     .filter(function (e) { return e.offsetParent !== null; });
 }
+/* Os dialogos podem abrir uns por cima dos outros (o talao sobre a gestao).
+   A pilha sabe qual esta em cima e a quem devolver o foco. */
 function abrirDialogo(elem) {
-  focoAnterior = document.activeElement;
+  if (pilha.some(function (x) { return x.elem === elem; })) return;
+  pilha.push({ elem: elem, antes: document.activeElement, chave: chaveFoco(document.activeElement) });
   elem.hidden = false;
   elem.classList.add("aberto");
   document.body.classList.add("travado");
-  var alvos = focaveis(elem);
-  if (alvos.length) alvos[0].focus();
+  var alvo = elem.querySelector('[aria-selected="true"]') || focaveis(elem)[0];
+  if (alvo) alvo.focus();
 }
 function fecharDialogo(elem) {
+  var reg = pilha.filter(function (x) { return x.elem === elem; })[0];
+  if (!reg) return;
+  pilha = pilha.filter(function (x) { return x !== reg; });
   elem.classList.remove("aberto");
   elem.hidden = true;
-  if (!$$(".velo.aberto,.painel.aberto,.lupa.aberto").length) document.body.classList.remove("travado");
-  if (focoAnterior && focoAnterior.focus) { focoAnterior.focus(); focoAnterior = null; }
+  if (!pilha.length) {
+    document.body.classList.remove("travado");
+    document.body.classList.remove("a-imprimir");
+  }
+  var alvo = document.contains(reg.antes) ? reg.antes : (reg.chave ? $(reg.chave) : null);
+  if (alvo && alvo.focus) alvo.focus({ preventScroll: true });
 }
-function fecharTodosDialogos() {
-  $$(".velo.aberto").forEach(fecharDialogo);
-  var lupa = $("#lupa");
-  if (lupa.classList.contains("aberto")) fecharDialogo(lupa);
+function fecharOdeCima() {
+  var topo = pilha[pilha.length - 1];
+  if (!topo) return;
+  if (topo.elem.id === "painel-talao") fecharTalao();
+  else if (topo.elem.id === "painel-gestao") fecharGestao();
+  else fecharDialogo(topo.elem);
 }
 var temporizadorAviso = null;
 function avisar(texto) {
@@ -616,11 +827,40 @@ function dialogoTexto(titulo, html) {
   $("#texto-corpo").innerHTML = html;
   abrirDialogo($("#velo-texto"));
 }
-function abrirLupa(src, alt) {
-  $("#lupa-img").src = src;
-  $("#lupa-img").alt = alt || "";
+/* Confirmacao dentro da pagina: as janelas nativas do navegador falham em
+   aplicacoes que abrem o site por dentro (Instagram, pre-visualizacoes). */
+function confirmar(pergunta, botao, depois) {
+  dialogoTexto("Confirmar", "<p>" + esc(pergunta) + "</p>" +
+    '<button type="button" class="botao" id="confirma-sim">' + esc(botao) + "</button>" +
+    '<button type="button" class="botao linha" data-acao="fechar-dialogo">Cancelar</button>');
+  $("#confirma-sim").addEventListener("click", function () { fecharDialogo($("#velo-texto")); depois(); });
+}
+var lupaFotos = [], lupaPos = 0;
+function abrirLupa(fotos, pos) {
+  if (!fotos.length) return;
+  lupaFotos = fotos;
+  mostrarLupa(pos);
   abrirDialogo($("#lupa"));
 }
+function mostrarLupa(pos) {
+  var n = lupaFotos.length;
+  lupaPos = (pos + n) % n;
+  var f = lupaFotos[lupaPos], conta = n > 1 ? (lupaPos + 1) + " de " + n : "";
+  $("#lupa-img").src = f.src;
+  $("#lupa-img").alt = f.legenda || "Fotografia da galeria";
+  $("#lupa-legenda").textContent = f.legenda && conta ? f.legenda + " (" + conta + ")" : f.legenda || conta;
+  $$(".lupa-passo").forEach(function (b) { b.hidden = n < 2; });
+}
+
+function alergeniosDe(p, v) {
+  return lista(p.alergenios).concat(v ? lista(v.alergenios) : []).filter(function (a, i, todos) {
+    return todos.map(function (x) { return x.toLowerCase(); }).indexOf(a.toLowerCase()) === i;
+  });
+}
+/* Ate quem faz os bolos confirmar a lista, o site nao a da como certa. */
+function confirmado(p) { return p.alergeniosOk === true && lista(p.alergenios).length > 0; }
+var AVISO_COZINHA = "Tudo é feito na mesma cozinha doméstica, onde se usam cereais com glúten, ovos, leite, soja, " +
+  "frutos de casca rija e sementes de sésamo. Não é possível garantir ausência de vestígios.";
 
 function abrirFicha(idProduto) {
   var p = CFG.produtos.filter(function (x) { return x.id === idProduto; })[0];
@@ -628,23 +868,27 @@ function abrirFicha(idProduto) {
   var vs = variantes(p), pr = faixaPreco(p), al = lista(p.alergenios);
   var h = "";
   if (p.imagem) h += '<img class="ficha-foto" src="' + esc(p.imagem) + '" alt="' + esc(p.nome) + '">';
-  h += '<p class="lede" style="font-size:19px">' + esc(p.descricao || "") + "</p>";
-  h += '<div class="ficha-bloco"><h4>Preço</h4><p>' + (pr.varios ? "desde " : "") + eur(pr.min) +
+  if (p.descricao) h += '<p class="lede">' + esc(p.descricao) + "</p>";
+  h += '<div class="ficha-bloco"><h4>Preço</h4><p>' + (pr.varios ? "Desde " : "") + eur(pr.min) +
     (p.unidade ? " por " + esc(p.unidade) : "") + "</p></div>";
   if (p.ingredientes) h += '<div class="ficha-bloco"><h4>Ingredientes</h4><p>' + esc(p.ingredientes) + "</p></div>";
   h += '<div class="ficha-bloco"><h4>Alergénios</h4>' +
-    (al.length ? '<div class="alergenios"><span class="alergenio">' + al.map(esc).join('</span><span class="alergenio">') + "</span></div>"
-      : '<p class="mini">Ainda não indicado. Pergunte antes de encomendar.</p>') +
-    '<p class="mini" style="margin-top:8px">Preparado numa cozinha onde se usam cereais com glúten, ovos, leite e frutos de casca rija.</p></div>';
+    (confirmado(p) ? "" : '<p class="por-confirmar">' + (al.length ? "Lista por confirmar." : "Por indicar.") +
+      " Se tem alergias, pergunte antes de encomendar.</p>") +
+    (al.length ? '<div class="alergenios"><span class="alergenio">' + al.map(esc).join('</span><span class="alergenio">') + "</span></div>" : "") +
+    '<p class="mini" style="margin-top:8px">' + AVISO_COZINHA + "</p></div>";
   if (p.conservacao) h += '<div class="ficha-bloco"><h4>Conservação</h4><p>' + esc(p.conservacao) + "</p></div>";
   if (prazoProduto(p)) {
     h += '<div class="ficha-bloco"><h4>Aviso prévio</h4><p>Este produto precisa de ' + prazoProduto(p) +
       " dias de antecedência.</p></div>";
   }
   if (vs.length) {
-    h += '<div class="ficha-bloco"><h4>Sabores</h4><ul style="margin:0;padding-left:18px">' +
+    h += '<div class="ficha-bloco"><h4>' + maius(palavras(p).varios) + '</h4><ul style="margin:0;padding-left:18px">' +
       vs.map(function (v) {
-        return "<li>" + esc(v.nome) + (v.descricao ? " — " + esc(v.descricao) : "") + " · " + eur(precoVar(p, v)) + "</li>";
+        var extra = lista(v.alergenios);
+        return "<li>" + esc(v.nome) + ", " + eur(precoVar(p, v)) +
+          (v.descricao ? '<br><span class="mini">' + esc(v.descricao) + "</span>" : "") +
+          (extra.length ? '<br><span class="mini">Contém ainda: ' + esc(extra.join(", ")) + "</span>" : "") + "</li>";
       }).join("") + "</ul></div>";
   }
   h += '<button type="button" class="botao" data-acao="fechar-dialogo">Voltar à montra</button>';
@@ -655,53 +899,62 @@ function abrirFicha(idProduto) {
 
 function textoPrivacidade() {
   var L = CFG.loja;
-  return "<p>Quando envia uma encomenda, " + esc(L.nome) + " recebe o seu nome, o seu contacto telefónico, " +
-    "a data escolhida e as notas que escrever. Esses dados servem apenas para preparar e entregar a encomenda " +
-    "e para falar consigo sobre ela.</p>" +
-    "<p>A mensagem é enviada pela aplicação que escolher (por exemplo o WhatsApp) e fica guardada nessa aplicação " +
-    "e no equipamento de quem gere a loja. Não há registo nem conta neste site e nada é partilhado com terceiros " +
-    "para fins comerciais.</p>" +
-    "<p>Pode pedir a qualquer momento que os seus dados sejam apagados" +
+  return "<p>Quando faz uma encomenda, " + esc(L.nome) + " recebe o seu nome, o seu telemóvel, a data, os produtos e as " +
+    "notas que escrever. Servem só para preparar a encomenda e falar consigo sobre ela.</p>" +
+    "<p>A mensagem segue pela aplicação que usar (por exemplo o WhatsApp) e fica nessa aplicação e no equipamento de quem " +
+    "gere a loja, até ser apagada." + (String(L.endpoint || "").trim()
+      ? " Ao carregar em enviar, segue também uma cópia para a caixa de encomendas da loja." : "") +
+    " Não há conta neste site, nem publicidade, nem estatísticas de visitas.</p>" +
+    "<p>Os produtos que escolhe ficam guardados no seu navegador, para não os perder se sair da página.</p>" +
+    "<p>Pode pedir a qualquer momento para ver, corrigir ou apagar os seus dados" +
     (L.email ? ", escrevendo para " + esc(L.email) : ", pelo mesmo contacto onde encomendou") + ".</p>" +
     '<button type="button" class="botao" data-acao="fechar-dialogo">Percebi</button>';
 }
 function textoAlergenios() {
+  function linha(nome, al, ok) {
+    return "<tr><td>" + esc(nome) + "</td><td>" + (al.length ? esc(maius(al.join(", "))) : "Por indicar") +
+      (ok ? "" : '<br><span class="por-confirmar">Por confirmar</span>') + "</td></tr>";
+  }
   var linhas = ativos().map(function (p) {
-    var al = lista(p.alergenios);
-    return "<tr><td style='padding:7px 0;border-bottom:1px dotted var(--linha)'>" + esc(p.nome) +
-      "</td><td style='padding:7px 0;border-bottom:1px dotted var(--linha);color:var(--nevoa)'>" +
-      (al.length ? esc(al.join(", ")) : "a confirmar") + "</td></tr>";
+    return linha(p.nome, lista(p.alergenios), confirmado(p)) + variantes(p).filter(function (v) {
+      return lista(v.alergenios).length;
+    }).map(function (v) { return linha(nomeCompleto(p, v), alergeniosDe(p, v), confirmado(p)); }).join("");
   }).join("");
-  return "<p>A lei obriga a informar sobre alergénios antes da compra, mesmo à distância. " +
-    "Esta é a informação disponível para cada produto.</p>" +
-    "<table style='width:100%;border-collapse:collapse;font-size:14px'>" + linhas + "</table>" +
-    "<p class='mini' style='margin-top:14px'>Tudo é feito na mesma cozinha doméstica, onde se manuseiam cereais com " +
-    "glúten, ovos, leite, frutos de casca rija, soja e sementes de sésamo. Não é possível garantir ausência de " +
-    "vestígios. Em caso de alergia grave, fale comigo antes de encomendar.</p>" +
+  return '<table class="tab-alergenios">' + linhas + "</table>" +
+    '<p class="mini" style="margin-top:14px">' + AVISO_COZINHA + " Em caso de alergia grave, fale comigo antes de encomendar.</p>" +
     '<button type="button" class="botao" data-acao="fechar-dialogo">Fechar</button>';
 }
 
 /* ------------------------------------------------------- 6. encomendar */
 function validar() {
   var L = CFG.loja;
-  if (!dataEscolhida) return "Escolha " + artigoDia(diaEntrega()) + " da entrega.";
+  function erro(msg, campo) { return { msg: msg, campo: campo || "" }; }
+  var antes = dataEscolhida;
+  acertarData();
+  if (antes && antes !== dataEscolhida) {
+    desenharDatas(); desenharProdutos(); desenharResumo(); desenharFaixa();
+    return erro("As encomendas para " + porExtenso(deIso(antes)) + " já fecharam. " +
+      (dataEscolhida ? "Passei para " + porExtenso(deIso(dataEscolhida)) + ", confirme se serve." : ""));
+  }
+  if (!dataEscolhida) return erro("Não há datas abertas para encomendar.");
   var itens = itensCarrinho();
-  if (!itens.length) return "Escolha pelo menos um produto.";
-  var fora = itens.filter(function (i) { return !i.serve; });
-  if (fora.length) return "“" + fora[0].nome + "” precisa de mais dias de aviso. Escolha outra data ou retire-o.";
+  if (!itens.length) return erro("Escolha pelo menos um produto.");
+  var fora = itens.filter(function (i) { return i.fora; });
+  if (fora.length) return erro("“" + fora[0].nome + "” " + fora[0].fora + ". Retire-o ou escolha outra data.");
   var minimo = num(L.minimoEncomenda);
-  if (minimo > 0 && subtotal() < minimo) return "A encomenda mínima é de " + eur(minimo) + ".";
-  if (!$("#f-nome").value.trim()) return "Falta o nome.";
-  if ($("#f-tel").value.replace(/\D/g, "").length < 9) return "O telemóvel parece incompleto.";
-  if (modoEntrega === "entrega" && !$("#f-morada").value.trim()) return "Falta a morada de entrega.";
-  if (!$("#f-consente").checked) return "Precisa de autorizar o uso do nome e contacto para tratar da encomenda.";
-  return "";
+  if (minimo > 0 && subtotal() < minimo) return erro("A encomenda mínima é de " + eur(minimo) + ".");
+  if (!$("#f-nome").value.trim()) return erro("Falta o nome.", "#f-nome");
+  if ($("#f-tel").value.replace(/\D/g, "").length < 9) return erro("O telemóvel parece incompleto.", "#f-tel");
+  if (modoEntrega === "entrega" && !$("#f-morada").value.trim()) return erro("Falta a morada de entrega.", "#f-morada");
+  if (!$("#f-consente").checked) return erro("Falta autorizar o uso do nome e do contacto para tratar da encomenda.", "#f-consente");
+  return null;
 }
-function marcarInvalidos(erro) {
-  $$("#form-encomenda input,#form-encomenda textarea").forEach(function (e) { e.removeAttribute("aria-invalid"); });
-  if (/nome/i.test(erro)) $("#f-nome").setAttribute("aria-invalid", "true");
-  if (/telem/i.test(erro)) $("#f-tel").setAttribute("aria-invalid", "true");
-  if (/morada/i.test(erro)) $("#f-morada").setAttribute("aria-invalid", "true");
+function mostrarErro(erro) {
+  $$("#form-encomenda [aria-invalid]").forEach(function (e) { e.removeAttribute("aria-invalid"); });
+  $("#erro-form").textContent = erro ? erro.msg : "";
+  if (!erro) return;
+  avisar(erro.msg);
+  if (erro.campo) { $(erro.campo).setAttribute("aria-invalid", "true"); $(erro.campo).focus(); }
 }
 
 function construirEncomenda() {
@@ -741,70 +994,73 @@ function textoEncomenda(e) {
 
 function enviarEncomenda(acao) {
   var erro = validar();
-  $("#erro-form").textContent = erro;
-  marcarInvalidos(erro);
-  if (erro) { avisar(erro); return; }
+  mostrarErro(erro);
+  if (erro) return;
 
-  var e = construirEncomenda();
+  var e = construirEncomenda(), texto = textoEncomenda(e), w = temWhatsapp();
   ultimaEncomenda = e;
-  var texto = textoEncomenda(e);
+  if (acao === "copiar" || !w) {
+    copiar(texto);
+    mostrarPosEnvio("Encomenda copiada. Cole-a numa mensagem para a " + esc(CFG.loja.nome) +
+      ". Só fica confirmada depois da minha resposta.");
+    return;
+  }
   publicarNoEndpoint(e, texto);
-
-  if (acao === "copiar") {
-    copiar(texto);
-    mostrarPosEnvio("Encomenda copiada. Pode colar numa mensagem para a " + esc(CFG.loja.nome) + ".");
-    return;
-  }
-  var w = temWhatsapp();
-  if (!w) {
-    copiar(texto);
-    mostrarPosEnvio("Ainda não há número de WhatsApp configurado. A encomenda foi copiada para poder ser enviada por mensagem.");
-    return;
-  }
-  window.open("https://wa.me/" + w + "?text=" + encodeURIComponent(texto), "_blank", "noopener");
-  mostrarPosEnvio("Abri o WhatsApp com a encomenda escrita. É só carregar em enviar. " +
-    "A encomenda só fica confirmada depois da minha resposta.");
+  var url = "https://wa.me/" + w + "?text=" + encodeURIComponent(texto);
+  window.open(url, "_blank", "noopener");
+  mostrarPosEnvio("Falta carregar em enviar no WhatsApp. A encomenda só fica confirmada depois da minha resposta.",
+    '<a class="botao linha" href="' + esc(url) + '" target="_blank" rel="noopener">O WhatsApp não abriu? Toque aqui</a>');
 }
-function mostrarPosEnvio(msg) {
-  $("#pos-envio").innerHTML = '<div class="ok-envio">' + msg + "</div>" +
+function mostrarPosEnvio(msg, extra) {
+  $("#pos-envio").innerHTML = '<div class="ok-envio" role="status">' + msg + "</div>" + (extra || "") +
     '<button type="button" class="botao linha" data-acao="talao-cliente">Ver o meu talão</button>' +
-    '<button type="button" class="botao linha" data-acao="calendario">Juntar ao calendário</button>';
+    '<button type="button" class="botao linha" data-acao="calendario">Juntar ao calendário</button>' +
+    '<button type="button" class="botao linha" data-acao="outra-encomenda">Fazer outra encomenda</button>';
 }
-/* Envio opcional para um endpoint (Formspree, Apps Script, etc.). Se o campo
-   estiver vazio o site comporta-se exactamente como antes. */
+/* Copia opcional para um formulario (Formspree, Google Apps Script). Vai como um
+   formulario normal, que e o que esses servicos aceitam sem autorizacao previa. */
+var enviadas = {};
 function publicarNoEndpoint(e, texto) {
   var url = String(CFG.loja.endpoint || "").trim();
-  if (!url || !window.fetch) return;
-  try {
-    fetch(url, {
-      method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=UTF-8" },
-      body: JSON.stringify({ origem: "site", encomenda: e, texto: texto })
-    }).catch(function () {});
-  } catch (err) {}
+  if (!/^https:\/\//i.test(url) || enviadas[e.id]) return;
+  enviadas[e.id] = true;
+  fetch(url, {
+    method: "POST", mode: "no-cors", keepalive: true,
+    body: new URLSearchParams({
+      _subject: "Encomenda de " + e.nome + " para " + porExtenso(deIso(e.data)),
+      nome: e.nome, telefone: e.telefone, data: e.data, total: eur(num(e.total)), mensagem: texto
+    })
+  }).catch(function () { delete enviadas[e.id]; });
 }
 function ficheiroCalendario(e) {
   var d = deIso(e.data), fim = maisDias(d, 1);
   function z(x) { return iso(x).replace(/-/g, ""); }
+  function limpo(s) { return String(s).replace(/([\\;,])/g, "\\$1"); }
   var linhas = [
     "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Li Bakes//PT", "CALSCALE:GREGORIAN",
     "BEGIN:VEVENT", "UID:" + e.id + "@libakes", "DTSTAMP:" + z(new Date()) + "T090000Z",
     "DTSTART;VALUE=DATE:" + z(d), "DTEND;VALUE=DATE:" + z(fim),
-    "SUMMARY:Encomenda " + CFG.loja.nome,
-    "DESCRIPTION:" + e.itens.map(function (i) { return i.qtd + "x " + i.nome; }).join(", ").replace(/,/g, "\\,"),
+    "SUMMARY:" + limpo((e.modo === "entrega" ? "Entrega" : "Levantar encomenda") + " " + CFG.loja.nome),
+    "DESCRIPTION:" + limpo(e.itens.map(function (i) { return i.qtd + "x " + i.nome; }).join(", ")),
     "END:VEVENT", "END:VCALENDAR"
   ];
-  descarregar(linhas.join("\r\n"), "entrega-" + e.data + ".ics", "text/calendar");
+  descarregar(linhas.join("\r\n"), "li-bakes-" + e.data + ".ics", "text/calendar");
 }
 
 function copiar(t) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(t).then(function () { avisar("Copiado."); }).catch(function () {});
+    navigator.clipboard.writeText(t).then(function () { avisar("Copiado."); }).catch(function () { copiarAntigo(t); });
     return;
   }
+  copiarAntigo(t);
+}
+function copiarAntigo(t) {
   var ta = document.createElement("textarea");
   ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
   document.body.appendChild(ta); ta.select();
-  try { document.execCommand("copy"); avisar("Copiado."); } catch (e) {}
+  var ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  avisar(ok ? "Copiado." : "O navegador não deixou copiar.");
   ta.remove();
 }
 function guardarFicheiro(blob, nome) {
@@ -862,12 +1118,15 @@ function paraCompacto(e) {
   };
 }
 function deCompacto(c, chave) {
-  if (!c || !c.n || !Array.isArray(c.i)) return null;
-  var itens = c.i.map(function (x) { return { id: "", nome: String(x[0]), qtd: num(x[1]), preco: num(x[2]) }; });
+  if (!c || !c.n || !dataValida(c.d) || !Array.isArray(c.i)) return null;
+  var itens = c.i.filter(Array.isArray).map(function (x) {
+    return { id: "", nome: String(x[0]), qtd: Math.max(0, Math.round(num(x[1]))), preco: num(x[2]) };
+  }).filter(function (x) { return x.qtd > 0; });
+  if (!itens.length) return null;
   var soma = itens.reduce(function (s, i) { return s + i.preco * i.qtd; }, 0);
   return {
-    id: hashCurto(chave || JSON.stringify(c)), codigo: chave || "", nome: c.n, telefone: c.t || "",
-    data: c.d || "", modo: c.m || "levantamento", morada: c.a || "", notas: c.o || "",
+    id: hashCurto(chave || JSON.stringify(c)), codigo: chave || "", nome: String(c.n), telefone: String(c.t || ""),
+    data: c.d, modo: c.m === "entrega" ? "entrega" : "levantamento", morada: String(c.a || ""), notas: String(c.o || ""),
     itens: itens, taxa: num(c.x), total: soma + num(c.x), estado: "nova", criado: new Date().toISOString()
   };
 }
@@ -876,10 +1135,10 @@ function enderecoBase() { return location.origin + location.pathname; }
 function talaoHTML(e) {
   var sub = e.itens.reduce(function (s, i) { return s + num(i.preco) * num(i.qtd); }, 0);
   var L = CFG.loja;
-  var h = '<div class="tal"><div class="tal-topo"><span>talão de encomenda</span><span>' +
+  var h = '<div class="tal"><div class="tal-topo"><span>Talão de encomenda</span><span>' +
     esc(String(e.id || "").slice(1, 6).toUpperCase()) + "</span></div>" +
     '<div class="tal-marca">' + esc(L.nome) + "</div>" +
-    '<div class="tal-sub">' + (e.data ? "entrega " + esc(porExtenso(deIso(e.data))) : "") + "</div>" +
+    '<div class="tal-sub">' + (e.data ? (e.modo === "entrega" ? "Entrega " : "Levantar ") + esc(noDiaExtenso(deIso(e.data))) : "") + "</div>" +
     '<div class="tal-info"><b>' + esc(e.nome) + "</b></div>" +
     (e.telefone ? '<div class="tal-info">' + esc(e.telefone) + "</div>" : "") +
     (e.modo === "entrega" ? '<div class="tal-info">Entrega: ' + esc(e.morada || "morada a combinar") + "</div>"
@@ -894,7 +1153,7 @@ function talaoHTML(e) {
   h += '<div class="tal-soma total"><span>Total</span><b>' + eur(num(e.total) || sub + num(e.taxa)) + "</b></div>";
   if (e.notas && e.notas !== "-") h += '<div class="tal-notas">' + esc(e.notas) + "</div>";
   h += '<div class="tal-rodape">' + esc(L.nome) + (L.zona ? "<br>" + esc(L.zona) : "") +
-    (L.pagamentos ? "<br>" + esc(L.pagamentos) : "") + "<br>obrigado pela encomenda</div></div>";
+    (L.pagamentos ? "<br>" + esc(L.pagamentos) : "") + "<br>Não serve de fatura</div></div>";
   return h;
 }
 function abrirTalao(e, dono) {
@@ -903,16 +1162,17 @@ function abrirTalao(e, dono) {
   var h = talaoHTML(e) + '<div class="tal-bts">' +
     '<button type="button" class="bt forte" data-acao="imprimir-talao">Imprimir talão</button>' +
     '<button type="button" class="bt" data-acao="copiar-ligacao">Copiar ligação</button>';
-  if (dono) {
-    h += jaTem ? '<span class="bt" style="opacity:.6">Já está registada</span>'
-      : '<button type="button" class="bt" data-acao="registar-enc">Registar na gestão</button>';
-  }
+  if (dono && jaTem) h += '<span class="bt">Já está registada</span>';
+  else if (dono && daLoja()) h += '<button type="button" class="bt" data-acao="registar-enc">Registar na gestão</button>';
+  else if (dono) h += '<button type="button" class="bt" data-acao="sou-da-loja">Sou da loja</button>';
   h += "</div>";
   talaoAberto = e;
   $("#conteudo-talao").innerHTML = h;
   abrirDialogo($("#painel-talao"));
 }
 function fecharTalao() {
+  /* a gestao, por baixo, redesenha-se primeiro para o foco voltar a um botao que ainda existe */
+  if ($("#painel-gestao").classList.contains("aberto")) desenharGestao();
   fecharDialogo($("#painel-talao"));
   talaoAberto = null;
   if (location.hash.indexOf("#enc=") === 0) history.replaceState(null, "", location.pathname + location.search);
@@ -921,15 +1181,29 @@ function verLigacaoTalao() {
   if (location.hash.indexOf("#enc=") !== 0) return;
   var bruto = location.hash.slice(5);
   var e = deCompacto(descodificar(bruto), bruto);
-  if (!e) { avisar("Este link de encomenda não é válido."); return; }
+  if (!e) { avisar("Esta ligação de encomenda não é válida."); return; }
   abrirTalao(e, true);
 }
 
 /* -------------------------------------------------------------- 8. gestao */
+/* O cliente recebe a mesma ligacao do talao que a loja. So nos equipamentos
+   onde a gestao ja foi aberta e que aparece o botao de registar. */
+function daLoja() {
+  if (!desbloqueado()) return false;
+  try { return localStorage.getItem(CHAVE_LOJA) === "1"; } catch (e) { return false; }
+}
+function entrarComoLoja(depois) {
+  function entrar() {
+    try { localStorage.setItem(CHAVE_LOJA, "1"); } catch (e) {}
+    depois();
+  }
+  if (desbloqueado()) entrar(); else pedirPin(entrar);
+}
 function abrirGestao() {
-  if (!desbloqueado()) { pedirPin(); return; }
-  abrirDialogo($("#painel-gestao"));
-  desenharGestao();
+  entrarComoLoja(function () {
+    abrirDialogo($("#painel-gestao"));
+    desenharGestao();
+  });
 }
 function fecharGestao() {
   fecharDialogo($("#painel-gestao"));
@@ -947,14 +1221,27 @@ function digerir(texto) {
   }
   return Promise.resolve(hashCurto("libakes:" + texto));
 }
-function pedirPin() {
-  var v = window.prompt("Código de acesso à gestão");
-  if (v === null) { if (location.hash === "#gestao") history.replaceState(null, "", location.pathname); return; }
-  digerir(v).then(function (h) {
-    if (h === String(CFG.loja.pin)) {
-      try { sessionStorage.setItem(CHAVE_PIN, h); } catch (e) {}
-      abrirGestao();
-    } else { avisar("Código errado."); }
+function pedirCodigo(titulo, texto, depois) {
+  dialogoTexto(titulo, '<form id="form-codigo"><p>' + texto + "</p>" +
+    '<label class="campo"><span>Código</span><input type="password" id="f-codigo" autocomplete="off"></label>' +
+    '<p class="erro" id="erro-codigo" role="alert"></p><button type="submit" class="botao">Continuar</button></form>');
+  $("#f-codigo").focus();
+  $("#form-codigo").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = $("#f-codigo").value.trim();
+    if (v) digerir(v).then(depois);
+  });
+}
+function pedirPin(depois) {
+  pedirCodigo("Gestão da loja", "Escreva o código de acesso.", function (h) {
+    if (h !== String(CFG.loja.pin)) {
+      $("#erro-codigo").textContent = "Código errado.";
+      $("#f-codigo").select();
+      return;
+    }
+    try { sessionStorage.setItem(CHAVE_PIN, h); } catch (e) {}
+    fecharDialogo($("#velo-texto"));
+    depois();
   });
 }
 
@@ -966,18 +1253,18 @@ function encomendasPorData() {
 function desenharGestao() {
   $$("#abas-gestao button").forEach(function (b) {
     b.setAttribute("aria-selected", b.dataset.aba === abaGestao ? "true" : "false");
+    /* no telemovel os separadores deslizam: o activo tem de estar a vista */
+    if (b.dataset.aba === abaGestao) b.parentElement.scrollLeft = b.offsetLeft - b.parentElement.offsetLeft - 60;
   });
-  var h = "";
-  if (porPublicar) {
-    h += '<div class="aviso">Tem alterações guardadas apenas neste equipamento. ' +
-      "Para o site público ficar igual, use <b>Publicar</b> nas Definições.</div>";
-  }
+  var h = '<div class="aviso" id="aviso-publicar" role="status" hidden></div>' + avisoChave();
   if (abaGestao === "encomendas") h += gestaoEncomendas();
   else if (abaGestao === "semana") h += gestaoSemana();
   else if (abaGestao === "produtos") h += gestaoProdutos();
+  else if (abaGestao === "galeria") h += gestaoGaleria();
   else if (abaGestao === "conteudo") h += gestaoConteudo();
   else h += gestaoDefinicoes();
   $("#conteudo-gestao").innerHTML = h;
+  mostrarEnvio();
 }
 
 var ESTADOS = ["nova", "confirmada", "paga", "entregue"];
@@ -985,36 +1272,45 @@ function gestaoEncomendas() {
   var h = '<div class="cartao"><h3>Registar encomenda recebida</h3>' +
     '<p class="mini">Cole aqui a mensagem que o cliente enviou e carregue em juntar. ' +
     "Se a mensagem trouxer a ligação do talão, basta abri-la e registar com um toque.</p>" +
-    '<textarea id="colar-enc" rows="5" placeholder="Encomenda Li Bakes&#10;Nome: ...&#10;Telefone: ...&#10;Entrega: ... [2026-09-27]&#10;Itens:&#10;- 2 x Cookies (9,00 €)"></textarea>' +
+    '<textarea id="colar-enc" rows="5" placeholder="Encomenda Li Bakes&#10;Nome: ...&#10;Telefone: ...&#10;Levantamento: ... [2027-01-10]&#10;Itens:&#10;- 2 x Cookies (9,00 €)"></textarea>' +
     '<div class="bts" style="margin-top:10px"><button type="button" class="bt forte" data-acao="importar-enc">Juntar encomenda</button>' +
     '<button type="button" class="bt" data-acao="exportar-csv">Exportar CSV</button></div></div>';
 
   var mapa = encomendasPorData(), datas = Object.keys(mapa).sort();
   if (!datas.length) return h + '<div class="cartao"><p class="mini">Ainda não há encomendas registadas.</p></div>';
 
-  h += '<div class="cartao"><h3>Encomendas registadas</h3>';
-  datas.forEach(function (k) {
-    var deste = mapa[k], tot = deste.reduce(function (s, e) { return s + num(e.total); }, 0);
-    h += '<div class="etiqueta-data">' + esc(porExtenso(deIso(k))) + " &middot; " + deste.length +
-      " encomenda" + (deste.length > 1 ? "s" : "") + " &middot; " + eur(tot) + "</div>";
-    deste.forEach(function (e) {
-      var est = e.estado || "nova";
-      h += '<div class="enc"><div><div class="quem">' + esc(e.nome) +
-        ' <span class="estado ' + esc(est) + '">' + esc(est) + "</span></div>" +
-        '<div class="det">' + esc(e.telefone) + " &middot; " +
-        e.itens.map(function (i) { return i.qtd + " &times; " + esc(i.nome); }).join(", ") +
-        (e.modo === "entrega" ? " &middot; entrega" : "") + "</div>" +
-        (e.morada ? '<div class="notas">' + esc(e.morada) + "</div>" : "") +
-        (e.notas && e.notas !== "-" ? '<div class="notas">' + esc(e.notas) + "</div>" : "") + "</div>" +
-        '<div class="dir"><div class="preco" style="font-size:19px">' + eur(num(e.total)) + "</div>" +
-        '<div class="bts" style="justify-content:flex-end;margin-top:6px">' +
-        '<button type="button" class="bt" data-acao="estado-enc" data-id="' + esc(e.id) + '">Estado</button>' +
-        '<button type="button" class="bt" data-acao="ver-talao" data-id="' + esc(e.id) + '">Talão</button>' +
-        '<button type="button" class="x" data-acao="apagar-enc" data-id="' + esc(e.id) + '" aria-label="Apagar">&times;</button>' +
-        "</div></div></div>";
-    });
-  });
-  return h + "</div>";
+  var hoje = iso(new Date());
+  var futuras = datas.filter(function (k) { return k >= hoje; }), passadas = datas.filter(function (k) { return k < hoje; });
+  h += '<div class="cartao"><h3>Por levantar</h3>' +
+    (futuras.length ? futuras.map(function (k) { return blocoDia(k, mapa[k]); }).join("") : '<p class="mini">Nada por levantar.</p>') + "</div>";
+  if (passadas.length) {
+    h += '<details class="cartao"><summary>Semanas anteriores (' + passadas.length + ")</summary>" +
+      passadas.reverse().map(function (k) { return blocoDia(k, mapa[k]); }).join("") + "</details>";
+  }
+  return h;
+}
+function blocoDia(k, deste) {
+  var tot = deste.reduce(function (s, e) { return s + num(e.total); }, 0);
+  return '<div class="etiqueta-data">' + esc(maius(porExtenso(deIso(k)))) + " &middot; " + deste.length +
+    " encomenda" + (deste.length > 1 ? "s" : "") + " &middot; " + eur(tot) + "</div>" + deste.map(function (e) {
+    var est = ESTADOS.indexOf(e.estado) >= 0 ? e.estado : "nova", tel = numeroCompleto(e.telefone);
+    return '<div class="enc"><div><div class="quem">' + esc(e.nome) + "</div>" +
+      '<div class="det">' + esc(e.telefone) + " &middot; " +
+      e.itens.map(function (i) { return num(i.qtd) + " &times; " + esc(i.nome); }).join(", ") +
+      (e.modo === "entrega" ? " &middot; entrega" : "") + "</div>" +
+      (e.morada ? '<div class="notas">' + esc(e.morada) + "</div>" : "") +
+      (e.notas && e.notas !== "-" ? '<div class="notas">' + esc(e.notas) + "</div>" : "") + "</div>" +
+      '<div class="dir"><div class="preco">' + eur(num(e.total)) + "</div>" +
+      '<div class="bts" style="justify-content:flex-end;margin-top:6px">' +
+      '<select class="estado ' + est + '" data-sel="estado" data-id="' + esc(e.id) + '" aria-label="Estado da encomenda de ' + esc(e.nome) + '">' +
+      ESTADOS.map(function (s) { return '<option value="' + s + '"' + (s === est ? " selected" : "") + ">" + maius(s) + "</option>"; }).join("") + "</select>" +
+      (tel.length >= 11 ? '<a class="bt" target="_blank" rel="noopener" href="https://wa.me/' + tel + "?text=" +
+        encodeURIComponent("Olá " + String(e.nome).split(" ")[0] + ", a sua encomenda para " + porExtenso(deIso(e.data)) +
+          " está confirmada. Total: " + eur(num(e.total)) + ".") + '">Responder</a>' : "") +
+      '<button type="button" class="bt" data-acao="ver-talao" data-id="' + esc(e.id) + '">Talão</button>' +
+      '<button type="button" class="x" data-acao="apagar-enc" data-id="' + esc(e.id) + '" aria-label="Apagar a encomenda de ' + esc(e.nome) + '">&times;</button>' +
+      "</div></div></div>";
+  }).join("");
 }
 
 function gestaoSemana() {
@@ -1022,7 +1318,11 @@ function gestaoSemana() {
   var opcoes = datas.slice();
   datasAbertas().map(iso).forEach(function (d) { if (opcoes.indexOf(d) < 0) opcoes.push(d); });
   opcoes.sort();
-  if (!semanaFolha || opcoes.indexOf(semanaFolha) < 0) semanaFolha = datas.length ? datas[0] : (opcoes[0] || null);
+  if (!semanaFolha || opcoes.indexOf(semanaFolha) < 0) {
+    var hoje = iso(new Date());
+    semanaFolha = datas.filter(function (d) { return d >= hoje; })[0] ||
+      opcoes.filter(function (d) { return d >= hoje; })[0] || opcoes[opcoes.length - 1] || null;
+  }
   if (!semanaFolha) return '<div class="cartao"><p class="mini">Ainda não há datas para preparar.</p></div>';
 
   var deste = mapa[semanaFolha] || [], totais = {}, valor = 0;
@@ -1032,10 +1332,10 @@ function gestaoSemana() {
   });
 
   var h = '<div class="cartao"><h3>Preparar a fornada</h3>' +
-    '<label class="campo" style="max-width:340px"><span>Entrega de</span><select data-sel="semana">' +
+    '<label class="campo" style="max-width:340px"><span>Fornada de</span><select data-sel="semana">' +
     opcoes.map(function (d) {
       return '<option value="' + d + '"' + (d === semanaFolha ? " selected" : "") + ">" +
-        esc(porExtenso(deIso(d))) + " (" + ((mapa[d] || []).length) + ")</option>";
+        esc(maius(porExtenso(deIso(d)))) + " (" + ((mapa[d] || []).length) + ")</option>";
     }).join("") + "</select></label>" +
     '<div class="bts"><button type="button" class="bt forte" data-acao="imprimir-semana">Folha de produção</button>' +
     '<button type="button" class="bt" data-acao="imprimir-taloes">Talões (' + deste.length + ")</button>" +
@@ -1047,7 +1347,7 @@ function gestaoSemana() {
   var nomes = Object.keys(totais).sort();
   if (!nomes.length) h += '<p class="mini">Sem encomendas para esta data.</p>';
   else h += nomes.map(function (n) {
-    return '<div class="enc"><div class="quem">' + esc(n) + '</div><div class="preco" style="font-size:20px">' + totais[n] + "</div></div>";
+    return '<div class="enc"><div class="quem">' + esc(n) + '</div><div class="preco">' + totais[n] + "</div></div>";
   }).join("");
   h += '<p class="mini" style="margin-top:12px">' + deste.length + " encomenda" + (deste.length === 1 ? "" : "s") +
     " &middot; " + eur(valor) + "</p></div>";
@@ -1055,7 +1355,7 @@ function gestaoSemana() {
 }
 
 function visto(idProd, idVar, campo, ligado, rotulo) {
-  return '<label class="visivel"><input type="checkbox" data-sel="marca" data-campo="' + campo +
+  return '<label class="interruptor"><input type="checkbox" data-sel="marca" data-campo="' + campo +
     '" data-id="' + esc(idProd) + '"' + (idVar ? ' data-var="' + esc(idVar) + '"' : "") +
     (ligado ? " checked" : "") + "> " + rotulo + "</label>";
 }
@@ -1076,58 +1376,101 @@ function campoNum(p, campo, rotulo, marcador, classe) {
     '" data-num="1" value="' + esc(fmtNum(p[campo])) + '" placeholder="' + esc(marcador) + '"></label>';
 }
 
+function campoSabor(p, v, campo, marcador) {
+  return '<input class="var-extra" type="text" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) + '" data-campo="' + campo +
+    '" value="' + esc(Array.isArray(v[campo]) ? v[campo].join(", ") : v[campo] || "") + '" placeholder="' + esc(marcador) +
+    '" aria-label="' + esc(marcador) + '">';
+}
+
 function gestaoProdutos() {
   var h = '<div class="cartao"><h3>Produtos</h3>' +
     '<p class="mini">A fotografia é cortada em quadrado e reduzida automaticamente, por isso pode usar a que saiu do ' +
-    "telemóvel. Um produto com sabores mostra o preço como “desde”. O campo de dias de aviso serve para bolos que " +
-    "precisam de encomenda antecipada.</p>";
-  CFG.produtos.forEach(function (p) {
+    "telemóvel. Um produto com sabores ou tamanhos mostra o preço como “desde”. O campo de dias de aviso serve para o que " +
+    "precisar de encomenda antecipada. Enquanto não marcar “alergénios confirmados”, o site diz ao cliente que a lista " +
+    "está por confirmar.</p>";
+  CFG.produtos.forEach(function (p, pos) {
     var ehDados = String(p.imagem || "").indexOf("data:") === 0;
-    var vs = p.variantes || [];
+    var vs = p.variantes || [], pal = palavras(p);
     h += '<div class="prod-cartao">' + caixaFoto(p, "prod-foto") + '<div class="prod-campos">' +
       campoTexto(p, "nome", "Nome", "Nome do produto", "largo") +
       campoTexto(p, "descricao", "Descrição", "Uma linha, aparece na montra", "largo") +
-      campoTexto(p, "alergenios", "Alergénios", "glúten, ovo, leite, separados por vírgula", "largo") +
+      campoTexto(p, "ingredientes", "Ingredientes", "Opcional, aparece na ficha do produto", "largo") +
+      campoTexto(p, "alergenios", "Alergénios", "Glúten, ovo, leite, separados por vírgula", "largo") +
       campoTexto(p, "conservacao", "Conservação", "Como guardar e quanto tempo dura", "largo") +
       campoNum(p, "preco", "Preço", "0,00") +
-      campoTexto(p, "unidade", "Unidade", "bolo, caixa") +
+      campoTexto(p, "unidade", "Unidade", "Caixa, bolo") +
       campoNum(p, "prazo", "Dias de aviso", "0") +
       '<div class="prod-rodape">' +
       '<label class="bt">' + (p.imagem ? "Trocar foto" : "Escolher foto") +
       '<input type="file" accept="image/*" hidden data-sel="foto" data-id="' + esc(p.id) + '"></label>' +
       (p.imagem ? '<button type="button" class="bt" data-acao="tirar-foto" data-id="' + esc(p.id) + '">Retirar foto</button>' : "") +
       (ehDados ? '<span class="mini">' + Math.round(p.imagem.length * 0.75 / 1024) + " KB</span>" : "") +
-      (!ehDados ? '<input type="text" style="flex:1 1 140px;padding:8px 9px;font-size:13px" data-prod="' + esc(p.id) +
+      (!ehDados ? '<input type="text" style="flex:1 1 140px;padding:8px 10px" data-prod="' + esc(p.id) +
         '" data-campo="imagem" value="' + esc(p.imagem || "") + '" placeholder="ou fotos/cookies.jpg">' : "") +
-      '<button type="button" class="x" data-acao="apagar-prod" data-id="' + esc(p.id) +
-      '" aria-label="Apagar" style="margin-left:auto">&times;</button></div>' +
+      '<span class="ordem"><button type="button" class="x" data-acao="subir-prod" data-id="' + esc(p.id) + '" aria-label="Subir ' + esc(p.nome) + '"' +
+      (pos ? "" : " disabled") + '>&uarr;</button><button type="button" class="x" data-acao="descer-prod" data-id="' + esc(p.id) + '" aria-label="Descer ' +
+      esc(p.nome) + '"' + (pos < CFG.produtos.length - 1 ? "" : " disabled") + ">&darr;</button>" +
+      '<button type="button" class="x" data-acao="apagar-prod" data-id="' + esc(p.id) + '" aria-label="Apagar ' + esc(p.nome) + '">&times;</button></span></div>' +
       '<div class="prod-marcas"><span>Marcadores</span>' +
-      visto(p.id, "", "ativo", p.ativo !== false, "visível") +
-      visto(p.id, "", "novo", !!p.novo, "nova fornada") +
-      visto(p.id, "", "destaque", !!p.destaque, "mais pedido") +
-      visto(p.id, "", "esgotado", !!p.esgotado, "esgotado") + "</div>";
+      visto(p.id, "", "ativo", p.ativo !== false, "Visível") +
+      visto(p.id, "", "novo", !!p.novo, "Nova fornada") +
+      visto(p.id, "", "destaque", !!p.destaque, "Mais pedido") +
+      visto(p.id, "", "esgotado", !!p.esgotado, "Esgotado") +
+      visto(p.id, "", "alergeniosOk", p.alergeniosOk === true, "Alergénios confirmados") + "</div>";
 
-    h += '<div class="sabores"><div class="sabores-topo"><span>Sabores' + (vs.length ? " (" + vs.length + ")" : "") + "</span>" +
-      '<button type="button" class="bt" data-acao="novo-sabor" data-id="' + esc(p.id) + '">Juntar sabor</button></div>';
-    if (!vs.length) h += '<p class="mini" style="margin:0">Sem sabores. O produto é vendido tal como está.</p>';
+    h += '<div class="sabores"><div class="sabores-topo"><select data-sel="opcoes" data-id="' + esc(p.id) +
+      '" aria-label="O que o cliente escolhe neste produto">' + Object.keys(PALAVRAS).map(function (k) {
+        return '<option value="' + k + '"' + (PALAVRAS[k] === pal ? " selected" : "") + ">" + maius(PALAVRAS[k].varios) + "</option>";
+      }).join("") + "</select>" +
+      '<button type="button" class="bt" data-acao="novo-sabor" data-id="' + esc(p.id) + '">Juntar ' + pal.um + "</button></div>";
+    if (!vs.length) h += '<p class="mini" style="margin:0">Sem opções. O produto é vendido tal como está.</p>';
     vs.forEach(function (v) {
-      h += '<div class="var-linha"><label class="var-foto" title="Foto do sabor">' +
+      h += '<div class="var-linha"><label class="var-foto" title="Foto ' + pal.de + pal.um + '">' +
         (v.imagem ? '<img src="' + esc(v.imagem) + '" alt="">' : '<span class="mais">+</span>') +
         '<input type="file" accept="image/*" hidden data-sel="foto" data-id="' + esc(p.id) + '" data-var="' + esc(v.id) + '"></label>' +
-        '<input class="var-nome" type="text" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) +
-        '" data-campo="nome" value="' + esc(v.nome) + '" placeholder="Nome do sabor">' +
-        '<input class="var-preco" type="text" inputmode="decimal" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) +
+        '<input class="var-nome" aria-label="Nome ' + pal.de + pal.um + '" type="text" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) +
+        '" data-campo="nome" value="' + esc(v.nome) + '" placeholder="Nome ' + pal.de + pal.um + '">' +
+        '<input class="var-preco" aria-label="Preço ' + pal.de + pal.um + '" type="text" inputmode="decimal" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) +
         '" data-campo="preco" value="' + esc(fmtNum(v.preco)) + '" placeholder="' + esc(fmtNum(p.preco)) + '">' +
-        visto(p.id, v.id, "ativo", v.ativo !== false, "visível") +
-        visto(p.id, v.id, "novo", !!v.novo, "nova fornada") +
+        visto(p.id, v.id, "ativo", v.ativo !== false, "Visível") +
+        visto(p.id, v.id, "novo", !!v.novo, "Nova fornada") +
         (v.imagem ? '<button type="button" class="bt" data-acao="tirar-foto" data-id="' + esc(p.id) +
           '" data-var="' + esc(v.id) + '">Sem foto</button>' : "") +
         '<button type="button" class="x" data-acao="apagar-sabor" data-id="' + esc(p.id) + '" data-var="' + esc(v.id) +
-        '" aria-label="Apagar">&times;</button></div>';
+        '" aria-label="Apagar ' + pal.o + pal.um + " " + esc(v.nome) + '">&times;</button>' +
+        campoSabor(p, v, "descricao", "Descrição " + pal.de + pal.um) + campoSabor(p, v, "alergenios", "Alergénios só " + pal.deste + pal.um) + "</div>";
     });
     h += "</div></div></div>";
   });
   return h + '<div class="bts" style="margin-top:14px"><button type="button" class="bt forte" data-acao="novo-prod">Juntar produto</button></div></div>';
+}
+
+function gestaoGaleria() {
+  var g = CFG.galeria, visivel = galeriaVisivel(fotosGaleria());
+  var h = '<div class="cartao"><h3>Galeria</h3>' +
+    '<p class="mini">Fotografias soltas, que não precisam de pertencer a um produto: uma caixa pronta a levar, a bancada, ' +
+    "uma fornada a sair do forno. Pode escolher várias de uma vez. São reduzidas automaticamente e aparecem no site por " +
+    "esta ordem, em quadrado. Ao tocar, o cliente vê a fotografia inteira com a legenda.</p>" +
+    '<div class="bts"><label class="bt forte">Juntar fotografias' +
+    '<input type="file" accept="image/*" multiple hidden data-sel="galeria"></label>' +
+    '<label class="interruptor"><input type="checkbox" data-sel="booleano" data-campo="galeriaProdutos"' +
+    (CFG.loja.galeriaProdutos !== false ? " checked" : "") + "> Mostrar também as fotografias dos produtos</label></div>";
+  if (!g.length) {
+    h += '<p class="mini" style="margin:14px 0 0">Ainda não há fotografias soltas. ' + (visivel
+      ? "Por agora a galeria mostra só as dos produtos." : "A secção aparece no site assim que juntar a primeira.") + "</p>";
+  } else {
+    h += '<div class="gal-grelha">' + g.map(function (f, i) {
+      var n = i + 1, ref = '" data-id="' + esc(f.id) + '" aria-label="';
+      return '<div class="gal-item"><img src="' + esc(f.imagem) + '" alt="" loading="lazy" decoding="async">' +
+        '<input type="text" data-conteudo="galeria" data-indice="' + i + '" data-campo="legenda" value="' + esc(f.legenda || "") +
+        '" placeholder="Legenda (opcional)" aria-label="Legenda da fotografia ' + n + '">' +
+        '<div class="gal-botoes"><button type="button" class="x" data-acao="gal-antes' + ref + "Passar a fotografia " + n + ' para antes"' +
+        (i ? "" : " disabled") + '>&larr;</button><button type="button" class="x" data-acao="gal-depois' + ref + "Passar a fotografia " + n +
+        ' para depois"' + (n < g.length ? "" : " disabled") + '>&rarr;</button><button type="button" class="x" data-acao="gal-tirar' + ref +
+        "Retirar a fotografia " + n + '">&times;</button></div></div>';
+    }).join("") + "</div>";
+  }
+  return h + "</div>";
 }
 
 function gestaoConteudo() {
@@ -1189,17 +1532,17 @@ function gestaoDefinicoes() {
         ? '<textarea data-loja="' + nome + '">' + esc(valor || "") + "</textarea>"
         : '<input type="text" data-loja="' + nome + '"' + (tipo === "num" ? ' data-num="1"' : "") +
           ' value="' + esc(tipo === "num" ? fmtNum(valor) : (valor || "")) + '">') +
-      (dica ? '<span class="mini" style="text-transform:none;letter-spacing:0;margin-top:4px">' + dica + "</span>" : "") + "</label>";
+      (dica ? '<span class="mini" style="font-weight:400;margin-top:4px">' + dica + "</span>" : "") + "</label>";
   }
   var h = '<div class="cartao"><h3>A loja</h3><div class="grelha2">' +
     campo("Nome", "nome", L.nome) + campo("Frase de entrada", "lema", L.lema) +
     campo("Localidade", "localidade", L.localidade) + "</div>" +
     campo("Texto de apresentação", "sobre", L.sobre, "", "area") +
-    campo("Zona de entrega", "zona", L.zona) + "</div>";
+    campo("Onde e como se recolhe", "zona", L.zona) + "</div>";
 
   h += '<div class="cartao"><h3>Contactos e redes</h3><div class="grelha2">' +
-    campo("WhatsApp", "whatsapp", L.whatsapp, "Com indicativo e sem espaços, por exemplo 351912345678") +
-    campo("Instagram", "instagram", L.instagram, "Endereço completo") +
+    campo("WhatsApp", "whatsapp", L.whatsapp, "O telemóvel da loja, por exemplo 912 345 678") +
+    campo("Instagram", "instagram", L.instagram, "Endereço completo da página, por exemplo https://www.instagram.com/libakes") +
     campo("Facebook", "facebook", L.facebook, "Deixe vazio para esconder") +
     campo("Email", "email", L.email, "Opcional") + "</div></div>";
 
@@ -1209,20 +1552,21 @@ function gestaoDefinicoes() {
     }).join("") + "</select>";
   };
   h += '<div class="cartao"><h3>Calendário</h3><div class="grelha2">' +
-    '<label class="campo"><span>Dia da entrega</span>' + opcaoDia("diaEntrega", diaEntrega()) + "</label>" +
+    '<label class="campo"><span>Dia da fornada</span>' + opcaoDia("diaEntrega", diaEntrega()) + "</label>" +
     '<label class="campo"><span>Encomendas fecham</span>' + opcaoDia("diaFecho", diaFecho()) + "</label>" +
     campo("Hora de fecho", "horaFecho", L.horaFecho, "0 a 23. Fecha a essa hora e 59 minutos", "num") +
     campo("Semanas visíveis", "semanas", L.semanas, "Quantas datas aparecem ao cliente", "num") + "</div>" +
     blocoDatas() +
-    '<p class="mini" style="margin:14px 0 0">Regra em uso: entrega ' + aoDia(diaEntrega()) +
-    ", encomendas fecham " + noDia(diaFecho()) + " anterior às " + horaFecho() + "h59.</p></div>";
+    '<p class="mini" style="margin:14px 0 0">Regra em uso: fornada ' + aoDia(diaEntrega()) +
+    ", encomendas fecham " + noDia(diaFecho()) + " anterior às " + horaFecho() + "h59. " +
+    "Se mudar os dias, reveja também a frase de entrada e as perguntas frequentes.</p></div>";
 
   h += '<div class="cartao"><h3>Recolha e pagamento</h3>' +
     '<div class="bts" style="margin-bottom:12px">' +
-    '<label class="visivel"><input type="checkbox" data-sel="booleano" data-campo="levantamento"' +
-    (L.levantamento !== false ? " checked" : "") + "> levantamento</label>" +
-    '<label class="visivel"><input type="checkbox" data-sel="booleano" data-campo="entrega"' +
-    (L.entrega === true ? " checked" : "") + "> entrega ao domicílio</label></div>" +
+    '<label class="interruptor"><input type="checkbox" data-sel="booleano" data-campo="levantamento"' +
+    (L.levantamento !== false ? " checked" : "") + "> Levantamento</label>" +
+    '<label class="interruptor"><input type="checkbox" data-sel="booleano" data-campo="entrega"' +
+    (L.entrega === true ? " checked" : "") + "> Entrega ao domicílio</label></div>" +
     '<p class="mini" style="margin:0 0 12px">Com as duas ligadas, o cliente escolhe. Com uma só, o site nem ' +
     "pergunta. Os campos de taxa e de entrega grátis só contam quando a entrega está ligada.</p>" +
     '<div class="grelha2">' +
@@ -1251,23 +1595,24 @@ function gestaoDefinicoes() {
   var usado = 0;
   try { usado = (localStorage.getItem(CHAVE_CFG) || "").length + (localStorage.getItem(CHAVE_ENC) || "").length; } catch (e) {}
   var porCento = Math.min(100, Math.round(usado / 50000));
-  h += '<div class="cartao"><h3>Publicar</h3>' +
-    '<p class="mini">As alterações acima ficam só neste equipamento. Para o site público mudar, ' +
-    "descarregue o pacote e substitua os ficheiros no GitHub. O pacote guarda as fotografias como ficheiros " +
-    "separados, o que deixa o site muito mais leve do que metê-las dentro do produtos.json.</p>" +
-    '<div class="medidor"><i style="width:' + porCento + '%"></i></div>' +
-    '<p class="mini">Espaço usado neste navegador: cerca de ' + Math.round(usado / 1024) + " KB de 5000 KB.</p>" +
-    '<div class="bts" style="margin-top:10px">' +
-    '<button type="button" class="bt forte" data-acao="publicar-pacote">Descarregar pacote (zip)</button>' +
+  h += '<div class="cartao" id="cartao-publicar"><h3>Publicar</h3>' +
+    '<p class="mini">O que muda na gestão fica só neste equipamento até ser publicado.</p>' + (GITHUB ? publicarLigado() : ligarGithubHTML()) +
+    "<details" + (GITHUB ? "" : " open") + "><summary>Publicar à mão, com um pacote</summary>" +
+    '<p class="mini" style="margin-top:8px">Descarregue o pacote, descompacte-o e envie para o GitHub o produtos.json e a pasta fotos.</p>' +
+    '<div class="bts">' +
+    '<button type="button" class="bt" data-acao="publicar-pacote">Descarregar pacote (zip)</button>' +
     '<button type="button" class="bt" data-acao="publicar-json">Só produtos.json</button>' +
     '<button type="button" class="bt" data-acao="copiar-json">Copiar conteúdo</button>' +
-    '<button type="button" class="bt" data-acao="marcar-publicado">Já publiquei</button>' +
+    '<button type="button" class="bt" data-acao="marcar-publicado">Já publiquei</button></div></details>' +
+    '<div class="medidor" style="margin-top:18px"><i style="width:' + porCento + '%"></i></div>' +
+    '<p class="mini">Espaço usado neste navegador: cerca de ' + Math.round(usado / 1024) + " KB de 5000 KB. Publicar as fotografias liberta-o.</p>" +
+    '<div class="bts" style="margin-top:10px">' +
     '<button type="button" class="bt perigo" data-acao="descartar-local">Descartar alterações locais</button></div></div>';
 
   h += '<div class="cartao"><h3>Cópia das encomendas</h3>' +
     '<p class="mini">As encomendas ficam guardadas neste navegador. Guarde uma cópia de vez em quando.</p>' +
     '<div class="bts"><button type="button" class="bt" data-acao="exportar-enc">Guardar cópia</button>' +
-    '<label class="bt">Repor cópia<input type="file" accept="application/json,.json" hidden data-sel="importar-enc"></label>' +
+    '<label class="bt">Juntar cópia<input type="file" accept="application/json,.json" hidden data-sel="importar-enc"></label>' +
     '<button type="button" class="bt perigo" data-acao="limpar-antigas">Apagar encomendas antigas</button></div></div>';
   return h;
 }
@@ -1281,30 +1626,52 @@ function acaoGestao(a, el) {
       guardarCfg(); desenharGestao(); desenharSite(); break;
 
     case "apagar-prod":
-      if (!confirm("Apagar este produto?")) return;
-      CFG.produtos = CFG.produtos.filter(function (p) { return p.id !== el.dataset.id; });
-      guardarCfg(); desenharGestao(); desenharSite(); break;
+      confirmar("Apagar este produto? Para o esconder por uns tempos basta desligar “visível”.", "Apagar", function () {
+        CFG.produtos = CFG.produtos.filter(function (p) { return p.id !== el.dataset.id; });
+        guardarCfg(); desenharGestao(); desenharSite();
+      });
+      break;
+
+    case "subir-prod": case "descer-prod": {
+      var de = CFG.produtos.map(function (p) { return p.id; }).indexOf(el.dataset.id), para = de + (a === "subir-prod" ? -1 : 1);
+      if (de < 0 || para < 0 || para >= CFG.produtos.length) return;
+      CFG.produtos.splice(para, 0, CFG.produtos.splice(de, 1)[0]);
+      guardarCfg(); desenharSite(); desenharGestao(); break;
+    }
 
     case "novo-sabor":
       alvo = achar(el.dataset.id, "");
       if (alvo) {
         alvo.variantes = alvo.variantes || [];
-        alvo.variantes.push({ id: id(), nome: "Novo sabor", descricao: "", preco: "", imagem: "", ativo: true, novo: true });
+        alvo.variantes.push({ id: id(), nome: palavras(alvo).novo + palavras(alvo).um, descricao: "", preco: "", imagem: "", ativo: true, novo: true });
         guardarCfg(); desenharSite(); desenharGestao();
       }
       break;
 
     case "apagar-sabor":
       alvo = achar(el.dataset.id, "");
-      if (alvo && confirm("Apagar este sabor?")) {
+      if (alvo) confirmar("Apagar " + palavras(alvo).este + palavras(alvo).um + "?", "Apagar", function () {
         alvo.variantes = (alvo.variantes || []).filter(function (v) { return v.id !== el.dataset.var; });
         guardarCfg(); desenharSite(); desenharGestao();
-      }
+      });
       break;
 
     case "tirar-foto":
       alvo = achar(el.dataset.id, el.dataset.var || "");
       if (alvo) { alvo.imagem = ""; guardarCfg(); desenharSite(); desenharGestao(); }
+      break;
+
+    case "gal-antes": case "gal-depois": {
+      var onde = CFG.galeria.map(function (g) { return g.id; }).indexOf(el.dataset.id), novo = onde + (a === "gal-antes" ? -1 : 1);
+      if (onde < 0 || novo < 0 || novo >= CFG.galeria.length) return;
+      CFG.galeria.splice(novo, 0, CFG.galeria.splice(onde, 1)[0]);
+      guardarCfg(); desenharSite(); desenharGestao(); break;
+    }
+    case "gal-tirar":
+      confirmar("Retirar esta fotografia da galeria?", "Retirar", function () {
+        CFG.galeria = CFG.galeria.filter(function (g) { return g.id !== el.dataset.id; });
+        guardarCfg(); desenharSite(); desenharGestao();
+      });
       break;
 
     case "ciclo-data": {
@@ -1338,74 +1705,80 @@ function acaoGestao(a, el) {
 
     case "importar-enc": {
       var e = interpretar($("#colar-enc").value);
-      if (!e) { avisar("Não consegui ler essa mensagem. Precisa das linhas Nome, Telefone, Entrega e Itens."); return; }
-      ENCOMENDAS.push(e); guardarEnc(); desenharGestao(); avisar("Encomenda registada.");
+      if (!e) { avisar("Não consegui ler essa mensagem. Precisa pelo menos das linhas Nome e Itens."); return; }
+      if (registarEncomenda(e)) desenharGestao();
       break;
     }
-    case "estado-enc": {
-      var enc = ENCOMENDAS.filter(function (x) { return x.id === el.dataset.id; })[0];
-      if (!enc) return;
-      enc.estado = ESTADOS[(ESTADOS.indexOf(enc.estado || "nova") + 1) % ESTADOS.length];
-      guardarEnc(); desenharGestao(); break;
-    }
     case "apagar-enc":
-      if (!confirm("Apagar esta encomenda?")) return;
-      ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.id !== el.dataset.id; });
-      guardarEnc(); desenharGestao(); break;
+      confirmar("Apagar esta encomenda?", "Apagar", function () {
+        ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.id !== el.dataset.id; });
+        guardarEnc(); desenharGestao();
+      });
+      break;
 
     case "ver-talao":
       alvo = ENCOMENDAS.filter(function (x) { return x.id === el.dataset.id; })[0];
       if (alvo) abrirTalao(alvo, false);
       break;
 
-    case "imprimir-semana": montarFolha(); window.print(); break;
+    case "imprimir-semana": montarFolha(); imprimir(); break;
     case "imprimir-taloes": {
       var doDia = ENCOMENDAS.filter(function (x) { return x.data === semanaFolha; });
       if (!doDia.length) { avisar("Não há encomendas registadas para esta data."); return; }
       $("#folha").innerHTML = doDia.map(talaoHTML).join("");
-      window.print(); break;
+      imprimir(); break;
     }
-    case "imprimir-etiquetas": if (montarEtiquetas()) window.print(); break;
+    case "imprimir-etiquetas": if (montarEtiquetas()) imprimir(); break;
     case "imprimir-talao":
-      if (talaoAberto) { $("#folha").innerHTML = talaoHTML(talaoAberto); window.print(); }
+      if (talaoAberto) { $("#folha").innerHTML = talaoHTML(talaoAberto); imprimir(); }
       break;
     case "copiar-ligacao":
       if (talaoAberto) copiar(enderecoBase() + "#enc=" + (talaoAberto.codigo || codificar(paraCompacto(talaoAberto))));
       break;
     case "registar-enc":
-      if (talaoAberto && !ENCOMENDAS.some(function (x) { return x.id === talaoAberto.id; })) {
-        ENCOMENDAS.push(talaoAberto); guardarEnc(); avisar("Encomenda registada.");
-      }
-      abrirTalao(talaoAberto, true);
+      if (talaoAberto) { registarEncomenda(talaoAberto); abrirTalao(talaoAberto, true); }
+      break;
+    case "sou-da-loja":
+      entrarComoLoja(function () { if (talaoAberto) abrirTalao(talaoAberto, true); });
       break;
     case "talao-cliente": if (ultimaEncomenda) abrirTalao(ultimaEncomenda, false); break;
     case "calendario": if (ultimaEncomenda) ficheiroCalendario(ultimaEncomenda); break;
 
+    case "publicar-site": publicarSite(false); break;
+    case "desligar-github":
+      confirmar("Desligar este equipamento do GitHub? A chave é apagada daqui e o botão Publicar deixa de funcionar neste navegador.", "Desligar", function () {
+        GITHUB = null; esquecer(CHAVE_GITHUB); envio = { fase: "", texto: "" }; desenharGestao();
+        avisar("Desligado. Para anular a chave de vez, apague-a também no GitHub.");
+      });
+      break;
+
     case "publicar-json":
+      if (prepararPacote().ficheiros.length > 1) {
+        avisar("Tem fotografias novas. Use o pacote, que as leva como ficheiros à parte."); return;
+      }
       descarregar(JSON.stringify(paraPublicar(), null, 2), "produtos.json"); break;
     case "publicar-pacote": publicarPacote(); break;
     case "copiar-json":
-      copiar(JSON.stringify(paraPublicar(), null, 2));
-      avisar("Conteúdo copiado. Cole no produtos.json do GitHub."); break;
+      copiar(JSON.stringify(prepararPacote().copia, null, 2)); break;
     case "marcar-publicado":
-      porPublicar = false;
-      guardar(CHAVE_CFG, { alterado: false, dados: CFG });
-      desenharGestao(); break;
+      lerPublicado().then(function (j) {
+        if (igualAoPublicado(j)) { largarLocais(j); avisar("Confirmado: o site público já tem estas alterações."); return; }
+        avisar("O site público ainda não tem estas alterações. O GitHub demora um a três minutos, tente daqui a pouco.");
+      }).catch(function () { avisar("Não consegui ler o site publicado. Tente outra vez."); });
+      break;
     case "descartar-local":
-      if (!confirm("Descartar as alterações locais e voltar ao que está publicado?")) return;
-      try { localStorage.removeItem(CHAVE_CFG); } catch (err) {}
-      location.reload(); break;
-
-    case "definir-pin": {
-      var v = window.prompt("Novo código de acesso (deixe vazio para cancelar)");
-      if (!v) return;
-      digerir(v).then(function (hh) {
-        CFG.loja.pin = hh;
-        try { sessionStorage.setItem(CHAVE_PIN, hh); } catch (err) {}
-        guardarCfg(); desenharGestao(); avisar("Código definido. Não se esqueça de publicar.");
+      confirmar("Descartar as alterações deste equipamento e voltar ao que está publicado?", "Descartar", function () {
+        lerPublicado().then(largarLocais).catch(function () { avisar("Não consegui ler o site publicado. Tente outra vez."); });
       });
       break;
-    }
+
+    case "definir-pin":
+      pedirCodigo("Código de acesso", "Escolha um código para entrar na gestão. Só passa a valer para todos depois de publicar.", function (hh) {
+        CFG.loja.pin = hh;
+        try { sessionStorage.setItem(CHAVE_PIN, hh); } catch (err) {}
+        guardarCfg(); fecharDialogo($("#velo-texto")); desenharGestao(); avisar("Código definido. Não se esqueça de publicar.");
+      });
+      break;
     case "tirar-pin":
       CFG.loja.pin = "";
       try { sessionStorage.removeItem(CHAVE_PIN); } catch (err) {}
@@ -1414,12 +1787,13 @@ function acaoGestao(a, el) {
     case "exportar-enc":
       descarregar(JSON.stringify(ENCOMENDAS, null, 2), "encomendas-" + iso(new Date()) + ".json"); break;
     case "exportar-csv": exportarCSV(); break;
-    case "limpar-antigas": {
-      if (!confirm("Apagar todas as encomendas com entrega anterior a hoje?")) return;
-      var limite = iso(new Date());
-      ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.data >= limite; });
-      guardarEnc(); desenharGestao(); break;
-    }
+    case "limpar-antigas":
+      confirmar("Apagar todas as encomendas de semanas anteriores a hoje?", "Apagar", function () {
+        var limite = iso(new Date());
+        ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.data >= limite; });
+        guardarEnc(); desenharGestao();
+      });
+      break;
   }
 }
 
@@ -1431,15 +1805,25 @@ function exportarCSV() {
       String(num(e.total).toFixed(2)).replace(".", ","), e.estado || "nova", e.notas || ""]);
   });
   var csv = "\uFEFF" + linhas.map(function (l) {
-    return l.map(function (c) { return '"' + String(c).replace(/"/g, '""') + '"'; }).join(";");
+    return l.map(function (c) {
+      var s = String(c);
+      if (/^[=@\t\r]|^[+-](?![\d\s])/.test(s)) s = "'" + s;     /* o Excel nao pode ler isto como formula */
+      return '"' + s.replace(/"/g, '""') + '"';
+    }).join(";");
   }).join("\r\n");
   descarregar(csv, "encomendas-" + iso(new Date()) + ".csv", "text/csv;charset=utf-8");
 }
 
 function interpretar(texto) {
   if (!texto || !texto.trim()) return null;
+  /* a ligacao do talao traz a encomenda exacta: e sempre preferivel ao texto */
+  var lig = texto.match(/#enc=([\w-]+)/), daLigacao = lig && deCompacto(descodificar(lig[1]), lig[1]);
+  if (daLigacao) return daLigacao;
+  /* as notas sao texto livre do cliente e podem ter linhas parecidas com as outras */
+  var partes = texto.split(/^notas?[ \t]*:/im), notas = (partes.slice(1).join("Notas:").split(/^tal[ãa]o[ \t]*:/im)[0] || "").trim();
+  texto = partes[0];
   var e = { id: id(), nome: "", telefone: "", data: "", modo: "levantamento", morada: "", itens: [],
-    total: 0, taxa: 0, notas: "", estado: "nova", criado: new Date().toISOString() };
+    total: 0, taxa: 0, notas: notas === "-" ? "" : notas, estado: "nova", criado: new Date().toISOString() };
   texto.split(/\r?\n/).forEach(function (l) {
     var t = l.trim(), m;
     if ((m = t.match(/^nome\s*:\s*(.+)$/i))) e.nome = m[1].trim();
@@ -1450,7 +1834,6 @@ function interpretar(texto) {
       if (mm) e.morada = mm[1].trim();
     }
     else if ((m = t.match(/\[(\d{4}-\d{2}-\d{2})\]/))) e.data = m[1];
-    else if ((m = t.match(/^notas?\s*:\s*(.+)$/i))) e.notas = m[1].trim() === "-" ? "" : m[1].trim();
     else if ((m = t.match(/^(?:entrega|levantamento)\s*:\s*([\d.,]+)\s*€/i))) e.taxa = num(m[1]);
     else if ((m = t.match(/^[-•*]\s*(\d+)\s*[x×]\s*(.+?)\s*\(([\d.,]+)\s*€?\)/i))) {
       e.itens.push({ id: "", nome: m[2].trim(), preco: num(m[3]), qtd: num(m[1]) });
@@ -1466,10 +1849,18 @@ function interpretar(texto) {
     e.data = abertas.length ? iso(abertas[0]) : iso(new Date());
   }
   e.total = e.itens.reduce(function (s, i) { return s + i.preco * i.qtd; }, 0) + num(e.taxa);
+  e.id = hashCurto(JSON.stringify(paraCompacto(e)));     /* a mesma mensagem da sempre o mesmo id */
   return e;
 }
 
 /* ----------------------------------------------------- 10. impressao */
+/* So com esta classe e que a impressao troca a pagina pela folha. Assim, quem
+   imprimir o site pelo menu do navegador recebe o site e nao uma pagina em branco. */
+function imprimir() {
+  if (window.claude) { avisar("Aqui é só uma pré-visualização: a impressão funciona no site publicado."); return; }
+  document.body.classList.add("a-imprimir");
+  window.print();
+}
 function montarFolha() {
   var deste = ENCOMENDAS.filter(function (e) { return e.data === semanaFolha; });
   var totais = {}, valor = 0;
@@ -1477,9 +1868,9 @@ function montarFolha() {
     valor += num(e.total);
     e.itens.forEach(function (i) { totais[i.nome] = (totais[i.nome] || 0) + num(i.qtd); });
   });
-  var h = '<div class="f-topo"><span>' + esc(CFG.loja.nome) + " &middot; folha de produção</span><span>" +
+  var h = '<div class="f-topo"><span>' + esc(CFG.loja.nome) + " &middot; Folha de produção</span><span>" +
     new Date().toLocaleDateString("pt-PT") + "</span></div>";
-  h += "<h1>Entrega de " + esc(porExtenso(deIso(semanaFolha), true)) + "</h1>";
+  h += "<h1>Fornada de " + esc(porExtenso(deIso(semanaFolha), true)) + "</h1>";
   h += '<p style="margin:0 0 4px">' + deste.length + " encomenda" + (deste.length === 1 ? "" : "s") +
     " &middot; " + eur(valor) + "</p>";
   h += '<h2>A fazer</h2><table class="f-tab">';
@@ -1493,62 +1884,107 @@ function montarFolha() {
       "  &middot;  " + eur(num(e.total)) + (e.modo === "entrega" ? "  &middot;  ENTREGA " + esc(e.morada || "") : "") + "</div>" +
       (e.notas ? '<div class="f-det"><i>' + esc(e.notas) + "</i></div>" : "") + "</div>";
   });
-  h += '<p class="f-rodape">Encomendas fecharam ' + noDia(diaFecho()) + ", " +
-    esc(porExtenso(fecho(deIso(semanaFolha)))) + ".</p>";
+  h += '<p class="f-rodape">Encomendas aceites até ' + esc(porExtenso(fecho(deIso(semanaFolha)))) + ".</p>";
   $("#folha").innerHTML = h;
+}
+/* "Bolo de cenoura" nao pode ir buscar os alergenios de um produto chamado "Bolo". */
+function produtoDoItem(i) {
+  var achado = null;
+  CFG.produtos.forEach(function (p) {
+    if (i.nome === p.nome) achado = { p: p, v: null };
+    (p.variantes || []).forEach(function (v) { if (i.nome === nomeCompleto(p, v)) achado = { p: p, v: v }; });
+  });
+  return achado;
 }
 function montarEtiquetas() {
   var deste = ENCOMENDAS.filter(function (e) { return e.data === semanaFolha; });
   if (!deste.length) { avisar("Não há encomendas para esta data."); return false; }
-  var cartoes = [];
+  var cartoes = [], porConfirmar = {};
   deste.forEach(function (e) {
     e.itens.forEach(function (i) {
-      var p = CFG.produtos.filter(function (x) { return String(i.nome).indexOf(x.nome) === 0; })[0];
-      var al = p ? lista(p.alergenios) : [];
+      var par = produtoDoItem(i), p = par && par.p, al = p ? alergeniosDe(p, par.v) : [];
+      if (!p || !confirmado(p)) porConfirmar[i.nome] = true;
       for (var n = 0; n < num(i.qtd); n++) {
         cartoes.push('<div class="etq"><b>' + esc(CFG.loja.nome) + "</b>" + esc(i.nome) +
           "<br>" + esc(e.nome) + " · " + esc(curta(deIso(e.data))) +
-          (al.length ? "<br>contém: " + esc(al.join(", ")) : "") +
+          (p && confirmado(p) ? "<br>Contém: " + esc(al.join(", ")) : "<br>Alergénios: ______________") +
           (p && p.conservacao ? "<br>" + esc(p.conservacao) : "") + "</div>");
       }
     });
   });
   $("#folha").innerHTML = '<div class="grelha-etq">' + cartoes.join("") + "</div>";
+  if (Object.keys(porConfirmar).length) avisar("Etiquetas sem alergénios, por confirmar: " + Object.keys(porConfirmar).join(", ") + ".");
   return true;
 }
 
 /* --------------------------------------------------------- 11. fotografias */
-function escolherFoto(idProduto, idVar, ficheiro) {
-  var LADO = 1000;
+/* Reduz a fotografia e devolve-a em JPEG. Nos produtos e cortada em quadrado, na
+   galeria fica inteira. Devolve "" se o navegador nao a conseguir ler. */
+function lerFoto(ficheiro, quadrado, depois) {
   function processar(fonte, larg, alt) {
-    var lado = Math.min(larg, alt), L = Math.min(LADO, lado);
-    var c = document.createElement("canvas");
-    c.width = L; c.height = L;
-    var ctx = c.getContext("2d");
-    ctx.fillStyle = "#FFF8E7"; ctx.fillRect(0, 0, L, L);
-    ctx.drawImage(fonte, (larg - lado) / 2, (alt - lado) / 2, lado, lado, 0, 0, L, L);
-    var alvo = achar(idProduto, idVar);
-    if (!alvo) return;
-    alvo.imagem = c.toDataURL("image/jpeg", 0.72);
-    guardarCfg(); desenharSite(); desenharGestao();
-    avisar("Fotografia actualizada.");
+    var c = document.createElement("canvas"), ctx, dados = "";
+    var lado = Math.min(larg, alt), w = quadrado ? lado : larg, h = quadrado ? lado : alt;
+    var escala = Math.min(1, (quadrado ? 1000 : 1200) / Math.max(w, h));
+    try {
+      c.width = Math.max(1, Math.round(w * escala)); c.height = Math.max(1, Math.round(h * escala));
+      ctx = c.getContext("2d");
+      ctx.fillStyle = "#FFF8E7"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(fonte, (larg - w) / 2, (alt - h) / 2, w, h, 0, 0, c.width, c.height);
+      dados = c.toDataURL("image/jpeg", 0.72);
+    } catch (e) {}
+    depois(dados.indexOf("data:image/jpeg") === 0 ? dados : "");
   }
-  if (window.createImageBitmap) {
-    createImageBitmap(ficheiro, { imageOrientation: "from-image" })
-      .then(function (bmp) { processar(bmp, bmp.width, bmp.height); })
-      .catch(function () { viaLeitor(); });
-  } else { viaLeitor(); }
-
   function viaLeitor() {
     var leitor = new FileReader();
+    leitor.onerror = function () { depois(""); };
     leitor.onload = function () {
       var img = new Image();
       img.onload = function () { processar(img, img.width, img.height); };
-      img.onerror = function () { avisar("Não consegui ler essa imagem."); };
+      img.onerror = function () { depois(""); };
       img.src = String(leitor.result);
     };
     leitor.readAsDataURL(ficheiro);
   }
+  if (window.createImageBitmap) {
+    createImageBitmap(ficheiro, { imageOrientation: "from-image" })
+      .then(function (bmp) { processar(bmp, bmp.width, bmp.height); }, viaLeitor);
+  } else { viaLeitor(); }
+}
+function escolherFoto(idProduto, idVar, ficheiro) {
+  lerFoto(ficheiro, true, function (dados) {
+    var alvo = achar(idProduto, idVar);
+    if (!dados) { avisar("Não consegui ler essa imagem."); return; }
+    if (!alvo) return;
+    alvo.imagem = dados;
+    guardarCfg(); desenharSite(); desenharGestao();
+    avisar("Fotografia atualizada.");
+  });
+}
+/* O navegador guarda cerca de 5 MB, e as encomendas vivem no mesmo sitio: a galeria
+   para antes do limite, para nunca impedir o registo de uma encomenda. */
+var LIMITE_GALERIA = 4200000;
+function juntarGaleria(ficheiros) {
+  var total = ficheiros.length, juntas = 0, falhas = 0, cheio = false;
+  var usado = JSON.stringify(CFG).length + JSON.stringify(ENCOMENDAS).length;
+  function acabar() {
+    if (juntas) { guardarCfg(); desenharSite(); desenharGestao(); }
+    var texto = juntas === 1 ? "Juntei 1 fotografia." : juntas ? "Juntei " + juntas + " fotografias." : "";
+    if (cheio) texto += (juntas ? " As outras não couberam: publique estas e junte depois o resto."
+      : "Já não há espaço neste navegador. Publique as fotografias que tem e junte depois estas.");
+    else if (falhas) texto += (texto ? " " : "") + (falhas === 1 ? "Não consegui ler 1 imagem." : "Não consegui ler " + falhas + " imagens.");
+    avisar(texto.trim());
+  }
+  function seguinte() {
+    if (cheio || !ficheiros.length) { acabar(); return; }
+    lerFoto(ficheiros.shift(), false, function (dados) {
+      if (!dados) falhas++;
+      else if (usado + dados.length > LIMITE_GALERIA) cheio = true;
+      else { CFG.galeria.push({ id: id(), imagem: dados, legenda: "" }); usado += dados.length; juntas++; }
+      seguinte();
+    });
+  }
+  if (total > 1) avisar("A preparar " + total + " fotografias.");
+  seguinte();
 }
 
 /* ------------------------------------------------------------ 12. pacote */
@@ -1608,32 +2044,301 @@ function limpaNome(s) {
   return String(s || "foto").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "foto";
 }
-function publicarPacote() {
-  var copia = JSON.parse(JSON.stringify(paraPublicar()));
-  var ficheiros = [], usados = {};
-  function tratar(o, rotulo) {
-    if (String(o.imagem || "").indexOf("data:") !== 0) return;
-    var base = limpaNome(rotulo), nome = base, n = 2;
-    while (usados[nome]) nome = base + "-" + n++;
-    usados[nome] = true;
-    ficheiros.push({ nome: "fotos/" + nome + ".jpg", dados: bytesDeDataURL(o.imagem) });
-    o.imagem = "fotos/" + nome + ".jpg";
+/* O que vai para o GitHub: o produtos.json e as fotografias novas como ficheiros. */
+function prepararPacote() {
+  var copia = JSON.parse(JSON.stringify(paraPublicar())), ficheiros = [], usados = {};
+  function cada(fn) {
+    copia.produtos.forEach(function (p) {
+      fn(p, p.nome);
+      (p.variantes || []).forEach(function (v) { fn(v, nomeCompleto(p, v, "-")); });
+    });
+    (copia.galeria || []).forEach(function (g) { fn(g, "galeria-" + (g.legenda || "")); });
   }
-  copia.produtos.forEach(function (p) {
-    tratar(p, p.nome);
-    (p.variantes || []).forEach(function (v) { tratar(v, p.nome + "-" + v.nome); });
+  /* os nomes das fotografias ja publicadas ficam reservados, para uma nova nao as substituir */
+  cada(function (o) { var m = String(o.imagem || "").match(/^fotos\/(.+)\.jpg$/); if (m) usados[m[1]] = true; });
+  cada(function (o, rotulo) {
+    if (String(o.imagem || "").indexOf("data:") !== 0) return;
+    /* o conteudo entra no nome: foto trocada e ficheiro novo, e ninguem ve a antiga guardada */
+    var nome = limpaNome(rotulo) + "-" + hashCurto(o.imagem).slice(1, 6);
+    if (!usados[nome]) ficheiros.push({ nome: "fotos/" + nome + ".jpg", dados: bytesDeDataURL(o.imagem), base64: o.imagem.split(",")[1] });
+    usados[nome] = true;
+    o.imagem = "fotos/" + nome + ".jpg";
   });
   ficheiros.unshift({ nome: "produtos.json", dados: bytesDeTexto(JSON.stringify(copia, null, 2)) });
+  return { copia: copia, ficheiros: ficheiros };
+}
+function publicarPacote() {
   try {
-    descarregar(fazerZip(ficheiros), "li-bakes-" + iso(new Date()) + ".zip", "application/zip");
+    descarregar(fazerZip(prepararPacote().ficheiros), "li-bakes-" + iso(new Date()) + ".zip", "application/zip");
     avisar("Pacote pronto. Descompacte e envie os ficheiros para o GitHub.");
   } catch (e) {
-    avisar("Não consegui criar o pacote. Use a opção só produtos.json.");
+    avisar("Não consegui criar o pacote.");
   }
 }
 
+/* ----------------------------------------------- 12b. publicar no GitHub */
+/* A chave e criada pela loja, serve so para este repositorio e fica so neste
+   navegador. Nunca entra em CFG, por isso nao pode ir no produtos.json nem no pacote,
+   e so e enviada para api.github.com. */
+var GITHUB = lerGuardado(CHAVE_GITHUB);      /* { repo: "dono/nome", chave: "...", ate: "2027-12-29" } */
+var envio = { fase: "", texto: "" };         /* fase: "" | enviar | espera | demora | erro */
+var PRAZO_ESPERA = 600000;
+var temporizadorEnvio = null;
+
+function lerGuardado(chave) { try { return JSON.parse(localStorage.getItem(chave) || "null"); } catch (e) { return null; } }
+function esquecer(chave) { try { localStorage.removeItem(chave); } catch (e) {} }
+function esquecerEnvio() { esquecer(CHAVE_ENVIO); }
+function envioPendente() {
+  var e = lerGuardado(CHAVE_ENVIO);
+  return e && e.marca ? e : null;
+}
+
+/* "dono/nome", o endereco no GitHub ou o endereco do site: vai dar tudo ao mesmo */
+function lerRepo(texto) {
+  var t = String(texto || "").trim().replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/[?#].*$/, "");
+  var site = t.match(/^([a-z0-9-]+)\.github\.io(?:\/([^\/]*))?/i);
+  if (site) return site[1] + "/" + (site[2] && !/\.html?$/i.test(site[2]) ? site[2] : site[1] + ".github.io");
+  var p = t.replace(/^github\.com\//i, "").split("/");
+  var dono = p[0] || "", nome = (p[1] || "").replace(/\.git$/i, "");
+  return /^[\w-]+$/.test(dono) && /^[\w.-]+$/.test(nome) && !/^\.+$/.test(nome) ? dono + "/" + nome : "";
+}
+function repoProvavel() {
+  return /\.github\.io$/i.test(location.hostname) ? lerRepo(location.hostname + location.pathname) : "";
+}
+
+/* erro com uma frase que se pode mostrar a quem gere a loja */
+function falha(texto) { var e = new Error(texto); e.legivel = true; return e; }
+function falhaDeRede() { var e = falha("Não consegui falar com o GitHub. Verifique a ligação à internet."); e.rede = true; return e; }
+function falhaGithub(estado, resposta) {
+  var dito = String((resposta && resposta.message) || ""), e;
+  if (estado === 401) e = "A chave do GitHub não é válida ou já acabou. Crie outra nas Definições.";
+  else if (estado === 429 || /rate limit/i.test(dito)) e = "O GitHub pediu para esperar. Tente outra vez daqui a uns minutos.";
+  else if (estado === 403) e = "A chave não tem autorização para escrever neste repositório. Ao criá-la, escolha o repositório do site e ponha Contents em Read and write.";
+  else if (estado === 404) e = "Não encontrei o repositório. Confirme o nome, e se a chave foi criada para ele.";
+  else if (estado === 409 || estado === 422) e = "O GitHub recusou a alteração. Se alguém publicou ao mesmo tempo, tente outra vez.";
+  else if (estado >= 500) e = "O GitHub está com problemas. Tente outra vez daqui a pouco.";
+  else e = "O GitHub respondeu com um erro (" + estado + ").";
+  return falha(e);
+}
+function pedirGithub(ligacao, metodo, caminho, corpo) {
+  var cabecalhos = { Authorization: "Bearer " + ligacao.chave, Accept: "application/vnd.github+json" };
+  if (corpo) cabecalhos["Content-Type"] = "application/json";
+  var travao = window.AbortController ? new AbortController() : null;
+  var relogio = travao ? setTimeout(function () { travao.abort(); }, 90000) : null;
+  return fetch("https://api.github.com/repos/" + ligacao.repo + caminho, {
+    method: metodo, headers: cabecalhos, body: corpo ? JSON.stringify(corpo) : undefined,
+    cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal: travao ? travao.signal : undefined
+  }).then(function (r) {
+    return r.json().catch(function () { return null; }).then(function (j) {
+      clearTimeout(relogio);
+      if (!r.ok) throw falhaGithub(r.status, j);
+      if (!j) throw falhaDeRede();
+      return j;
+    });
+  }, function () {
+    clearTimeout(relogio);
+    throw falhaDeRede();
+  });
+}
+/* Onde esta o site: ramo, ultimo commit e lista de ficheiros. */
+function verRepositorio(ligacao) {
+  var v = { ficheiros: {} };
+  return pedirGithub(ligacao, "GET", "").then(function (r) {
+    v.ramo = r.default_branch || "main";
+    return pedirGithub(ligacao, "GET", "/git/ref/heads/" + encodeURIComponent(v.ramo));
+  }).then(function (r) {
+    v.commit = r.object.sha;
+    return pedirGithub(ligacao, "GET", "/git/commits/" + v.commit);
+  }).then(function (c) {
+    v.arvore = c.tree.sha;
+    return pedirGithub(ligacao, "GET", "/git/trees/" + v.arvore + "?recursive=1");
+  }).then(function (t) {
+    (t.tree || []).forEach(function (f) { v.ficheiros[f.path] = f.sha; });
+    if (!v.ficheiros["produtos.json"]) {
+      throw falha("Não encontrei o produtos.json em " + ligacao.repo + ". Confirme se é este o repositório do site.");
+    }
+    return v;
+  });
+}
+
+/* Vai tudo num so commit: ou muda tudo, ou nao muda nada. */
+function publicarSite(forcar) {
+  if (envio.fase === "enviar" || envio.fase === "espera") return;
+  if (PREVISUALIZACAO) { avisar("Isto é uma pré-visualização, não publica nada. O botão funciona no endereço verdadeiro do site."); return; }
+  if (!GITHUB) {
+    abaGestao = "definicoes"; desenharGestao();
+    $("#cartao-publicar").scrollIntoView({ block: "start" });
+    avisar("Falta ligar este equipamento ao GitHub. Só se faz uma vez.");
+    return;
+  }
+  if (falhaCarregar) { avisar("O site não carregou bem. Recarregue a página antes de publicar."); return; }
+  escreverCfg.agora();
+  var ligacao = GITHUB, pacote = prepararPacote(), marca = impressao(pacote.copia), v, incerto = false;
+  var fotos = pacote.ficheiros.slice(1), novos = [], pendente = envioPendente();
+  mudarEnvio("enviar", "A preparar.");
+  verRepositorio(ligacao).then(function (x) {
+    v = x;
+    return pedirGithub(ligacao, "GET", "/git/blobs/" + v.ficheiros["produtos.json"]);
+  }).then(function (b) {
+    var la = "";
+    try { la = impressao(JSON.parse(new TextDecoder().decode(bytesDeDataURL("," + b.content)))); } catch (e) {}
+    if (la === marca) return true;                 /* ja la esta: falta so o site mudar */
+    if (!forcar && la !== basePublicada && !(pendente && la === pendente.marca)) {
+      var erro = new Error("mudou"); erro.mudou = true; throw erro;
+    }
+    fotos = fotos.filter(function (f) { return !v.ficheiros[f.nome]; });
+    return fotos.reduce(function (antes, f, i) {
+      return antes.then(function () {
+        mudarEnvio("enviar", "A enviar a fotografia " + (i + 1) + " de " + fotos.length + ".");
+        return pedirGithub(ligacao, "POST", "/git/blobs", { content: f.base64, encoding: "base64" });
+      }).then(function (r) { novos.push({ path: f.nome, mode: "100644", type: "blob", sha: r.sha }); });
+    }, Promise.resolve()).then(function () {
+      mudarEnvio("enviar", "A gravar.");
+      novos.unshift({ path: "produtos.json", mode: "100644", type: "blob", content: JSON.stringify(pacote.copia, null, 2) + "\n" });
+      return pedirGithub(ligacao, "POST", "/git/trees", { base_tree: v.arvore, tree: novos });
+    }).then(function (t) {
+      return pedirGithub(ligacao, "POST", "/git/commits", {
+        message: "Atualização pela Gestão da loja, " + iso(new Date()), tree: t.sha, parents: [v.commit]
+      });
+    }).then(function (c) {
+      return pedirGithub(ligacao, "PATCH", "/git/refs/heads/" + encodeURIComponent(v.ramo), { sha: c.sha, force: false })
+        .catch(function (e) { incerto = !!e.rede; throw e; });
+    });
+  }).then(function () {
+    var agora = Date.now();
+    guardar(CHAVE_ENVIO, { marca: marca, quando: agora });
+    esperarSite(marca, agora);
+  }).catch(function (e) {
+    if (e.mudou) {
+      mudarEnvio("", "");
+      confirmar("O site público mudou depois de começar estas alterações, talvez a partir de outro equipamento. Se publicar, o que mudou lá perde-se.",
+        "Publicar mesmo assim", function () { publicarSite(true); });
+      return;
+    }
+    mudarEnvio("erro", incerto
+      ? "A ligação falhou no último passo e não sei se chegou a seguir. Carregue outra vez em Publicar, não há perigo de repetir."
+      : (e.legivel ? e.message : "Algo correu mal a falar com o GitHub.") + " O site continua como estava e as suas alterações estão guardadas aqui.");
+  });
+}
+function esperarSite(marca, desde) {
+  mudarEnvio("espera", "");
+  clearTimeout(temporizadorEnvio);
+  temporizadorEnvio = setTimeout(function () {
+    fetch("produtos.json?v=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; }).then(function (j) {
+        if (j && impressao(j) === marca) { envioConcluido(j); return; }
+        if (Date.now() - desde < PRAZO_ESPERA) { esperarSite(marca, desde); return; }
+        mudarEnvio("demora", "");
+      });
+  }, 8000);
+}
+function envioConcluido(j) {
+  esquecerEnvio();
+  envio = { fase: "", texto: "" };
+  if (!porPublicar || igualAoPublicado(j)) largarLocais(j);
+  else {
+    /* entretanto ja se mexeu noutra coisa: fica por publicar, mas a partir da versao nova */
+    basePublicada = impressao(j); divergiu = false;
+    guardarCfg(); desenharFaixaLocal();
+  }
+  mostrarEnvio();
+  avisar("Publicado. Os clientes já veem as alterações.");
+}
+
+function mudarEnvio(fase, texto) { envio = { fase: fase, texto: texto || "" }; mostrarEnvio(); }
+function mostrarBotoesPublicar() {
+  var ocupado = envio.fase === "enviar" || envio.fase === "espera";
+  $$('[data-acao="publicar-site"]').forEach(function (b) {
+    b.textContent = envio.fase === "enviar" ? "A publicar" : envio.fase === "espera" ? "Quase pronto" : "Publicar";
+    b.disabled = ocupado || (!porPublicar && b.id !== "publicar-topo");
+  });
+  $("#publicar-topo").hidden = !porPublicar && !ocupado;
+}
+function mostrarEnvio() {
+  mostrarBotoesPublicar();
+  var a = $("#aviso-publicar"), h = "";
+  if (!a) return;
+  if (envio.fase === "enviar") h = "<b>A publicar.</b> " + esc(envio.texto) + " Não feche esta página.";
+  else if (envio.fase === "espera") h = "<b>Enviado.</b> O GitHub está a atualizar o site, o que demora um a três minutos. Já pode fechar esta página.";
+  else if (envio.fase === "demora") {
+    h = "<b>O GitHub recebeu as alterações, mas o site ainda não mudou.</b> Espere mais um pouco e recarregue a página. Se continuar assim, veja o " +
+      (GITHUB ? '<a href="https://github.com/' + esc(GITHUB.repo) + '/actions" target="_blank" rel="noopener noreferrer">estado no GitHub</a>.' : "estado no GitHub.");
+  } else if (envio.fase === "erro") h = "<b>Não foi publicado.</b> " + esc(envio.texto);
+  else if (porPublicar) {
+    h = divergiu
+      ? "<b>O site público mudou depois de começar estas alterações.</b> Se publicar agora, o que mudou lá perde-se. " +
+        "Anote o que alterou aqui, volte à versão publicada e repita as alterações."
+      : "Tem alterações guardadas só neste equipamento. Carregue em <b>Publicar</b>, em cima, para os clientes as verem.";
+  }
+  a.innerHTML = h;
+  a.hidden = !h;
+}
+function avisoChave() {
+  if (!GITHUB || !dataValida(GITHUB.ate)) return "";
+  var faltam = diasEntre(hojeZero(), deIso(GITHUB.ate));
+  if (faltam > 21) return "";
+  return '<div class="aviso">' + (faltam < 0 ? "<b>A chave do GitHub já acabou.</b>"
+    : "<b>A chave do GitHub acaba " + (faltam === 0 ? "hoje" : faltam === 1 ? "amanhã" : "daqui a " + faltam + " dias") + ".</b>") +
+    " Em Definições, desligue este equipamento e ligue-o outra vez com uma chave nova.</div>";
+}
+
+function publicarLigado() {
+  return '<p>Ligado a <b>' + esc(GITHUB.repo) + "</b>." + (dataValida(GITHUB.ate) ? " A chave acaba a " + esc(porExtenso(deIso(GITHUB.ate), true)
+    .replace(/^[^,]+, /, "")) + "." : "") + "</p>" +
+    '<div class="bts"><button type="button" class="bt forte" data-acao="publicar-site">Publicar</button>' +
+    '<button type="button" class="bt" data-acao="desligar-github">Desligar este equipamento</button></div>' +
+    '<p class="mini" style="margin:10px 0 16px">' + (CFG.loja.pin ? "" : "Quem abrir este navegador pode publicar. Convém proteger a gestão com um código, em Avançado. ") +
+    'As chaves criadas veem-se e apagam-se <a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">nesta página do GitHub</a>.</p>';
+}
+function ligarGithubHTML() {
+  var repo = repoProvavel(), nome = repo.split("/")[1], daquiAUmAno = iso(maisDias(hojeZero(), 365));
+  var off = PREVISUALIZACAO ? " disabled" : "";
+  return '<div class="ligar"><h4>Ligar ao GitHub, uma só vez</h4>' +
+    (PREVISUALIZACAO ? '<p class="por-confirmar">Isto é uma pré-visualização: não cole aqui nenhuma chave. Faça-o no endereço verdadeiro do site.</p>' : "") +
+    '<ol><li>Abra a <a href="https://github.com/settings/personal-access-tokens/new?name=Li%20Bakes%20site&amp;description=Publicar%20a%20partir%20da%20Gest%C3%A3o' +
+    '&amp;expires_in=365&amp;contents=write" target="_blank" rel="noopener noreferrer">página da chave no GitHub</a>, com a conta da loja. O nome, o prazo de um ano e a permissão já vão preenchidos.</li>' +
+    "<li>Em <b>Repository access</b>, escolha <b>Only select repositories</b> e, na lista, " + (nome ? "<b>" + esc(nome) + "</b>" : "o repositório do site") + ".</li>" +
+    "<li>Em <b>Permissions</b>, confirme que <b>Contents</b> está em <b>Read and write</b>.</li>" +
+    "<li>Carregue em <b>Generate token</b> e copie a chave, que começa por github_pat_.</li>" +
+    "<li>Cole-a aqui e carregue em <b>Ligar</b>.</li></ol>" +
+    '<form id="form-github" autocomplete="off"><div class="grelha2">' +
+    '<label class="campo"><span>Repositório do site</span><input type="text" id="gh-repo" value="' + esc(repo) + '" placeholder="conta/repositório" autocapitalize="off" spellcheck="false"' + off + "></label>" +
+    '<label class="campo"><span>Chave</span><input type="password" id="gh-chave" placeholder="github_pat_" autocomplete="off"' + off + "></label>" +
+    '<label class="campo"><span>A chave acaba a</span><input type="date" id="gh-ate" value="' + daquiAUmAno + '"' + off + '><span class="mini">Serve para o avisar a tempo. Vazio, se não tiver prazo.</span></label></div>' +
+    '<p class="erro" id="gh-erro" role="alert"></p>' +
+    '<button type="submit" class="bt forte" id="gh-ligar"' + off + ">Ligar</button></form>" +
+    '<p class="mini" style="margin:12px 0 16px">A chave fica só neste navegador e não vai para o site nem para o pacote. Não a envie por mensagem nem a use em equipamentos partilhados.</p></div>';
+}
+function ligarGithub() {
+  var ligacao = { repo: lerRepo($("#gh-repo").value), chave: $("#gh-chave").value.trim(), ate: $("#gh-ate").value };
+  function erro(texto, campo) { $("#gh-erro").textContent = texto; if (campo) $(campo).focus(); }
+  erro("");
+  if (PREVISUALIZACAO) return;
+  if (!ligacao.repo) { erro("Escreva o repositório como conta/nome, por exemplo libakes/site.", "#gh-repo"); return; }
+  if (/^gh[a-z]_/.test(ligacao.chave)) { erro("Essa chave é do tipo antigo, que dá acesso a todos os repositórios da conta. Crie uma pela ligação do passo 1.", "#gh-chave"); return; }
+  if (!/^github_pat_\w{10,}$/.test(ligacao.chave)) { erro("Isso não parece uma chave completa. Começa por github_pat_ e é comprida.", "#gh-chave"); return; }
+  var b = $("#gh-ligar");
+  b.disabled = true; b.textContent = "A confirmar";
+  verRepositorio(ligacao).then(function () {
+    /* escrever um pedaco solto, que nao entra no site, e a unica forma de saber se a chave deixa publicar */
+    return pedirGithub(ligacao, "POST", "/git/blobs", { content: "Li Bakes", encoding: "utf-8" });
+  }).then(function () {
+    GITHUB = ligacao;
+    var ficou = guardar(CHAVE_GITHUB, ligacao);
+    desenharGestao();
+    avisar(ficou ? "Ligado. A partir de agora basta carregar em Publicar." : "Ligado, mas só até fechar esta página: o navegador não deixou guardar a chave.");
+  }).catch(function (e) {
+    var texto = e.legivel ? e.message : "Algo correu mal a falar com o GitHub. Tente outra vez.";
+    if (!document.contains(b)) { avisar(texto); return; }
+    b.disabled = false; b.textContent = "Ligar";
+    erro(texto.replace(" Crie outra nas Definições.", " Confirme se a copiou inteira."));
+  });
+}
+window.addEventListener("beforeunload", function (ev) { if (envio.fase === "enviar") { ev.preventDefault(); ev.returnValue = ""; } });
+
 /* -------------------------------------------------------------- 13. eventos */
 function ligarRevelacao() {
+  document.documentElement.classList.add("com-revelacao");
   if (!window.IntersectionObserver) { $$(".revela").forEach(function (e) { e.classList.add("vista"); }); return; }
   var obs = new IntersectionObserver(function (entradas) {
     entradas.forEach(function (en) {
@@ -1644,19 +2349,31 @@ function ligarRevelacao() {
 }
 
 document.addEventListener("click", function (ev) {
+  var foco = chaveFoco(document.activeElement);
+  tratarClique(ev);
+  reporFoco(foco);
+});
+function tratarClique(ev) {
   var lupa = ev.target.closest("[data-lupa]");
   if (lupa) {
     var img = lupa.querySelector("img");
-    abrirLupa(lupa.dataset.lupa, img ? img.alt : "");
+    abrirLupa([{ src: lupa.dataset.lupa, legenda: img ? img.alt : "" }], 0);
     return;
   }
+  var daGaleria = ev.target.closest("[data-galeria]");
+  if (daGaleria) { abrirLupa(fotosGaleria(), +daGaleria.dataset.galeria); return; }
   var lig = ev.target.closest('a[href^="#"]');
   if (lig) {
     var alvoHref = lig.getAttribute("href");
     if (alvoHref === "#gestao") { ev.preventDefault(); abrirGestao(); return; }
     if (alvoHref !== "#" && !lig.dataset.acao) {
       var destino = document.querySelector(alvoHref);
-      if (destino) { ev.preventDefault(); destino.scrollIntoView({ block: "start" }); return; }
+      if (destino) {
+        ev.preventDefault();
+        destino.scrollIntoView({ block: "start" });
+        destino.tabIndex = -1; destino.focus({ preventScroll: true });
+        return;
+      }
     }
   }
   var el = ev.target.closest("[data-mais],[data-menos],[data-data],[data-abrir],[data-acao],[data-aba],[data-ficha],[data-modo]");
@@ -1694,24 +2411,41 @@ document.addEventListener("click", function (ev) {
     }
     case "ver-privacidade": ev.preventDefault(); dialogoTexto("Os seus dados", textoPrivacidade()); return;
     case "ver-alergenios": ev.preventDefault(); dialogoTexto("Alergénios", textoAlergenios()); return;
-    case "fechar-dialogo": fecharTodosDialogos(); return;
+    case "esvaziar": case "outra-encomenda":
+      carrinho = {};
+      $("#f-notas").value = "";
+      guardarCarrinho(); desenharProdutos(); desenharResumo();
+      if (a === "outra-encomenda") $("#produtos").scrollIntoView({ block: "start" });
+      return;
+    case "recarregar": location.reload(); return;
+    case "abrir-gestao": abrirGestao(); return;
+    case "fechar-dialogo": fecharDialogo(el.closest(".velo")); return;
     case "fechar-lupa": fecharDialogo($("#lupa")); return;
+    case "lupa-antes": mostrarLupa(lupaPos - 1); return;
+    case "lupa-depois": mostrarLupa(lupaPos + 1); return;
+    case "galeria-mais": {
+      galeriaToda = true; desenharGaleria();
+      var nova = $('[data-galeria="' + LOTE_GALERIA + '"]');
+      if (nova) nova.focus({ preventScroll: true });
+      return;
+    }
     case "fechar-gestao": fecharGestao(); return;
     case "fechar-talao": fecharTalao(); return;
   }
   acaoGestao(a, el);
-});
+}
 
 document.addEventListener("keydown", function (ev) {
-  if (ev.key === "Escape") {
-    if ($("#lupa").classList.contains("aberto")) return fecharDialogo($("#lupa"));
-    if ($("#painel-talao").classList.contains("aberto")) return fecharTalao();
-    if ($("#painel-gestao").classList.contains("aberto")) return fecharGestao();
-    if ($$(".velo.aberto").length) return fecharTodosDialogos();
+  var topo = pilha[pilha.length - 1];
+  if (!topo) return;
+  if (ev.key === "Escape") { fecharOdeCima(); return; }
+  if (topo.elem.id === "lupa" && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+    ev.preventDefault();
+    mostrarLupa(lupaPos + (ev.key === "ArrowLeft" ? -1 : 1));
+    return;
   }
   if (ev.key !== "Tab") return;
-  var aberto = $(".velo.aberto") || $(".painel.aberto");
-  if (!aberto) return;
+  var aberto = topo.elem;
   var alvos = focaveis(aberto);
   if (!alvos.length) return;
   var primeiro = alvos[0], ultimo = alvos[alvos.length - 1];
@@ -1723,7 +2457,22 @@ $$(".velo,.lupa").forEach(function (v) {
   v.addEventListener("click", function (ev) { if (ev.target === v) fecharDialogo(v); });
 });
 
+/* no telemovel, passar o dedo muda de fotografia */
+var toqueLupa = null;
+$("#lupa").addEventListener("touchstart", function (ev) {
+  toqueLupa = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY } : null;
+}, { passive: true });
+$("#lupa").addEventListener("touchend", function (ev) {
+  if (!toqueLupa || lupaFotos.length < 2) return;
+  var dx = ev.changedTouches[0].clientX - toqueLupa.x, dy = ev.changedTouches[0].clientY - toqueLupa.y;
+  toqueLupa = null;
+  if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.5) mostrarLupa(lupaPos + (dx > 0 ? -1 : 1));
+}, { passive: true });
+
 var guardarSite = adiar(function () { desenharSite(); }, 400);
+/* fechar o separador logo a seguir a escrever nao pode perder a ultima alteracao */
+function guardarJa() { escreverCfg.agora(); guardarCarrinho.agora(); }
+window.addEventListener("pagehide", guardarJa);
 document.addEventListener("input", function (ev) {
   var t = ev.target, alvo;
   if (t.dataset.prod) {
@@ -1742,6 +2491,11 @@ document.addEventListener("input", function (ev) {
 });
 
 document.addEventListener("change", function (ev) {
+  var foco = chaveFoco(document.activeElement);
+  tratarMudanca(ev);
+  reporFoco(foco);
+});
+function tratarMudanca(ev) {
   var t = ev.target, sel = t.dataset.sel, alvo;
   if (!sel) return;
   if (sel === "marca") {
@@ -1753,9 +2507,21 @@ document.addEventListener("change", function (ev) {
   } else if (sel === "foto" && t.files && t.files[0]) {
     escolherFoto(t.dataset.id, t.dataset.var || "", t.files[0]);
     t.value = "";
+  } else if (sel === "galeria" && t.files && t.files.length) {
+    juntarGaleria(Array.prototype.slice.call(t.files));
+    t.value = "";
+  } else if (sel === "opcoes") {
+    alvo = achar(t.dataset.id, "");
+    if (alvo) {
+      if (t.value !== "sabores" && PALAVRAS[t.value]) alvo.opcoes = t.value; else delete alvo.opcoes;
+      guardarCfg(); desenharSite(); desenharGestao();
+    }
   } else if (sel === "dia") {
     CFG.loja[t.dataset.campo] = num(t.value);
     guardarCfg(); desenharSite(); desenharGestao();
+  } else if (sel === "estado") {
+    alvo = ENCOMENDAS.filter(function (x) { return x.id === t.dataset.id; })[0];
+    if (alvo) { alvo.estado = t.value; guardarEnc(); desenharGestao(); }
   } else if (sel === "semana") {
     semanaFolha = t.value; desenharGestao();
   } else if (sel === "importar-enc" && t.files && t.files[0]) {
@@ -1764,17 +2530,26 @@ document.addEventListener("change", function (ev) {
       try {
         var j = JSON.parse(String(leitor.result));
         if (!Array.isArray(j)) throw new Error("formato");
-        ENCOMENDAS = j; guardarEnc(); desenharGestao(); avisar("Cópia reposta.");
+        var tidas = {}, novas = 0;
+        ENCOMENDAS.forEach(function (x) { tidas[x.id] = true; });
+        j.forEach(function (x) {
+          if (!x || !x.id || tidas[x.id] || !dataValida(x.data) || !Array.isArray(x.itens)) return;
+          tidas[x.id] = true; ENCOMENDAS.push(x); novas++;
+        });
+        if (guardarEnc()) avisar(novas === 1 ? "Juntei 1 encomenda." : "Juntei " + novas + " encomendas.");
+        desenharGestao();
       } catch (err) { avisar("Este ficheiro não é uma cópia válida."); }
     };
     leitor.readAsText(t.files[0]);
+    t.value = "";
   }
-});
+}
 
 $("#form-encomenda").addEventListener("submit", function (ev) { ev.preventDefault(); enviarEncomenda("enviar"); });
+document.addEventListener("submit", function (ev) { if (ev.target.id === "form-github") { ev.preventDefault(); ligarGithub(); } });
 
 window.addEventListener("hashchange", function () {
-  if (location.hash === "#gestao") { fecharTalao(); abrirGestao(); return; }
+  if (location.hash === "#gestao") { if (talaoAberto) fecharTalao(); abrirGestao(); return; }
   if (location.hash.indexOf("#enc=") === 0) { verLigacaoTalao(); return; }
 });
 
@@ -1789,13 +2564,18 @@ window.addEventListener("scroll", function () {
   $("#nav").classList.toggle("deslocada", y > 12);
 }, { passive: true });
 
-/* a meia-noite as datas mudam: refresca sem obrigar a recarregar */
-setInterval(function () {
-  if ($(".painel.aberto")) return;
-  var antes = dataEscolhida;
-  desenharDatas();
+/* As datas mudam com o relogio e a pagina pode ficar aberta dias a fio. */
+function refrescarDatas() {
+  if (pilha.length) return;
+  var antes = dataEscolhida, foco = chaveFoco(document.activeElement);
+  desenharDatas(); desenharFaixa();
   if (antes !== dataEscolhida) { desenharProdutos(); desenharResumo(); }
-  desenharFaixa();
-}, 600000);
+  reporFoco(foco);
+}
+setInterval(refrescarDatas, 600000);
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "hidden") guardarJa(); else refrescarDatas();
+});
 
+ligarRevelacao();
 arrancar();
