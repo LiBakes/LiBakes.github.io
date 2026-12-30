@@ -542,7 +542,6 @@ function desenharSite() {
   desenharTestemunhos();
   dadosEstruturados();
   desenharFaixaLocal();
-  $("#lig-gestao").hidden = !(PREVISUALIZACAO || equipamentoDaLoja());
 }
 
 /* Quem gere a loja ve aqui a sua versao, nao a do publico. Sem este aviso
@@ -1544,15 +1543,15 @@ function seguirEndereco() {
 /* -------------------------------------------------------------- 8. gestao */
 /* O cliente recebe a mesma ligacao do talao que a loja. So nos equipamentos
    onde a gestao ja foi aberta e que aparece o botao de registar. */
-/* Um equipamento passa a ser da loja quando se abre nele a Gestao. So a partir dai
-   aparecem a ligacao no rodape e o botao de registar encomendas. */
+/* Um equipamento passa a ser da loja quando se abre nele a Gestao, em #gestao ou pela
+   gestao.html. So a partir dai aparece o botao de registar encomendas no talao. O site nao
+   tem ligacao nenhuma para a Gestao. */
 function equipamentoDaLoja() {
   try { return localStorage.getItem(CHAVE_LOJA) === "1"; } catch (e) { return false; }
 }
 function entrarComoLoja(depois) {
   function entrar() {
     try { localStorage.setItem(CHAVE_LOJA, "1"); } catch (e) {}
-    $("#lig-gestao").hidden = false;
     /* pede ao navegador para nao apagar os dados deste site */
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
     depois();
