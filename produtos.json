@@ -5,7 +5,7 @@
     "sobre": "Faço tudo de raiz, em quantidades pequenas, com manteiga a sério e sem pressa. Há uma fornada por semana, para levantar ao domingo, e assim nada chega a ninguém com mais de um dia.",
     "zona": "Levantamento em Samora Correia, combinado por mensagem.",
     "localidade": "Samora Correia",
-    "whatsapp": "351937836106",
+    "whatsapp": "351900000000",
     "instagram": "",
     "facebook": "",
     "email": "",
@@ -26,13 +26,15 @@
     "endpoint": "",
     "pin": "",
     "moeda": "EUR",
-    "entrega": false
+    "entrega": false,
+    "maximoProduto": 10,
+    "sinal": 30
   },
   "produtos": [
     {
       "id": "p1",
       "nome": "Cookies",
-      "descricao": "Caixa de 6, ao gosto.",
+      "descricao": "Caixa de 6, de um só sabor ou sortida.",
       "preco": 9,
       "unidade": "caixa",
       "imagem": "",
@@ -73,6 +75,15 @@
           "preco": "",
           "imagem": "",
           "ativo": true
+        },
+        {
+          "id": "v5",
+          "nome": "Caixa sortida",
+          "descricao": "Escolha as 6, misturando os sabores.",
+          "preco": 10,
+          "imagem": "",
+          "ativo": true,
+          "sortida": 6
         }
       ]
     },
@@ -175,20 +186,24 @@
     {
       "id": "p7",
       "nome": "Bolo de aniversário",
-      "descricao": "",
+      "descricao": "Por pedido, com a massa, o recheio e os dizeres que escolher.",
       "preco": 50,
       "unidade": "bolo",
       "imagem": "",
       "alergenios": "",
       "ativo": true,
       "prazo": 0,
-      "conservacao": ""
+      "conservacao": "",
+      "pedido": true,
+      "tamanhos": "10 pessoas = 50\n15 pessoas = 65\n20 pessoas = 80",
+      "massas": "Chocolate, Baunilha, Cenoura",
+      "recheios": "Frutos vermelhos, Doce de ovo, Brigadeiro"
     }
   ],
   "perguntas": [
     {
       "p": "Como funciona a encomenda?",
-      "r": "Escolhe a data, as quantidades, preenche o nome e o telemóvel e envia. A mensagem chega-me pelo WhatsApp. A encomenda só fica confirmada depois de eu responder."
+      "r": "Escolhe a data, as quantidades, preenche o nome e o telemóvel e envia. A mensagem chega-me pelo WhatsApp. A encomenda só fica aceite depois de eu responder e de receber o sinal de 30%."
     },
     {
       "p": "Até quando posso encomendar?",
@@ -200,7 +215,7 @@
     },
     {
       "p": "Como se paga?",
-      "r": "Por MB WAY, transferência ou numerário no momento do levantamento. Combinamos quando confirmo a encomenda."
+      "r": "Para aceitar a encomenda peço um sinal de 30%, por MB WAY ou transferência. O resto paga-se no levantamento, por MB WAY, transferência ou numerário."
     },
     {
       "p": "Posso alterar ou cancelar?",

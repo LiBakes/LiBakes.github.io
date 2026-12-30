@@ -494,7 +494,7 @@ details.cartao>summary{cursor:pointer;font-weight:500;color:var(--tijolo)}
 .prod-foto .selo-vazio{width:56px;height:34px;color:var(--tijolo);opacity:.35;stroke-width:.6px}
 .prod-campos{display:grid;grid-template-columns:1fr 120px 120px;gap:10px;align-items:center}
 .prod-campos .largo{grid-column:1/-1}
-.campo-mini{display:block;min-width:0}
+.campo-mini{display:block;min-width:0;align-self:end}
 .campo-mini>span{display:block;font-size:15px;font-weight:500;color:var(--carvao);margin-bottom:2px}
 .prod-campos input[type=text]{padding:8px 10px;font-size:16px}
 .prod-rodape,.prod-marcas{grid-column:1/-1;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -584,6 +584,46 @@ label.campo>span.mini{font-size:15px;font-weight:400;margin:4px 0 0;color:var(--
 .etq{border:1px dashed var(--linha);border-radius:var(--raio);padding:12px 14px;font-size:14px;line-height:1.4}
 .etq b{font-family:var(--serifa);font-size:20px;font-weight:600;display:block;color:var(--tijolo)}
 .grelha-etq{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+
+/* ------------------------------------------------ enquanto os produtos nao chegam */
+.a-carregar main,.a-carregar footer{display:none}
+.a-carregar .faixa .envolve{min-height:var(--faixa-alta,62px)}
+.a-carregar .faixa .envolve::before{content:"A abrir a montra";color:var(--nevoa)}
+@media (max-width:720px){.a-carregar{--faixa-alta:148px}}
+
+/* ----------------------------------------------------------------- caixa sortida */
+.sub-linha>.ver{grid-area:3/2}
+.sub-linha>.ver:disabled{opacity:.6}
+.produto.aberto .sub-linha>.ver{background:none;color:var(--tijolo)}
+.produto.aberto .sub-linha>.ver:hover{background:var(--areia)}
+@media (max-width:560px){.sub-linha>.ver{grid-area:4/1;margin-top:10px;padding-left:8px;padding-right:8px}}
+.caixa-conta{margin:0 0 6px;font-size:17px}
+.caixa-conta b{font-weight:500;color:var(--tijolo)}
+.caixa-lista{margin-bottom:18px}
+.caixa-linha{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 0;border-bottom:1px solid var(--linha-suave)}
+.caixa-linha b{font-weight:500}
+.caixa-linha small{display:block;font-size:15px;color:var(--nevoa);line-height:1.4}
+.botao:disabled{opacity:.55;cursor:default}
+.resumo small.dentro{display:block;font-size:15px;line-height:1.35;color:var(--nevoa)}
+.escolhas{border:none;margin:0 0 14px;padding:0;min-width:0}
+.escolhas legend{padding:0;margin-bottom:8px;font-weight:500;color:var(--carvao)}
+.ficha-escolha{position:relative;display:inline-block;margin:0 7px 8px 0;cursor:pointer}
+.ficha-escolha input{position:absolute;opacity:0;width:1px;height:1px}
+.ficha-escolha span{display:block;border:1px solid var(--borda);border-radius:var(--pilula);background:var(--papel);padding:9px 16px;font-size:16px;line-height:1.35}
+.ficha-escolha:hover span{background:var(--areia)}
+.ficha-escolha input:checked+span{background:var(--tijolo);border-color:var(--tijolo);color:var(--creme)}
+.ficha-escolha input:focus-visible+span{outline:2px solid var(--tijolo);outline-offset:3px}
+#form-pedido .nota-sinal{margin:4px 0 14px}
+#form-pedido .campo>.mini{font-weight:400;margin-top:4px}
+.pedido-campos textarea{min-height:92px;font-size:16px}
+.tal-notas,.enc .notas,.f-det i{white-space:pre-line}
+.duvidas{margin:0 0 18px;padding-left:20px}
+.duvidas li{margin:6px 0}
+.nota-sinal{margin:10px 0 0;font-size:16px;line-height:1.45;color:var(--carvao)}
+.nota-sinal b{font-weight:500;color:var(--tijolo)}
+.aviso.calmo{border-left-color:var(--linha)}
+.var-sortida{display:inline-flex;align-items:center;gap:6px;font-size:15px;color:var(--nevoa)}
+.var-linha .var-sortida input[type=text]{width:58px;text-align:center}
 
 /* --------------------------------------------------------------- revelacao */
 /* so se esconde quando o codigo que volta a mostrar esta mesmo a correr */

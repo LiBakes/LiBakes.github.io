@@ -17,7 +17,7 @@ var PADRAO = {
     semanas: 8, diaEntrega: 0, diaFecho: 3, horaFecho: 23,
     diasBloqueados: [], diasCheios: [],
     levantamento: true, entrega: false, moradaLevantamento: "", taxaEntrega: 0, entregaGratisAcima: 0,
-    minimoEncomenda: 0,
+    minimoEncomenda: 0, maximoProduto: 10, sinal: 30,
     pagamentos: "MB WAY, transferência ou numerário no levantamento",
     nif: "", livroReclamacoes: "",
     endpoint: "", pin: "", moeda: "EUR"
@@ -35,10 +35,13 @@ var CHAVE_PIN = "libakes-pin-ok";
 var CHAVE_LOJA = "libakes-equipamento-da-loja";
 var CHAVE_GITHUB = "libakes-github";   /* chave de acesso: so neste navegador, nunca dentro de CFG */
 var CHAVE_ENVIO = "libakes-envio";     /* publicacao enviada, a espera que o site mude */
+var CHAVE_ENVIADO = "libakes-enviado"; /* cesto que ja seguiu por WhatsApp */
+var CHAVE_APAGADAS = "libakes-encomendas-apagadas";
 var PREVISUALIZACAO = false;           /* true so na copia de um ficheiro, que nao publica nada */
 
 var CFG = JSON.parse(JSON.stringify(PADRAO));
 var ENCOMENDAS = [];
+var APAGADAS = {};           /* id -> quando, para uma copia antiga nao as ressuscitar */
 var carrinho = {};
 var abertos = {};
 var dataEscolhida = null;
@@ -48,6 +51,7 @@ var ultimaEncomenda = null;
 var abaGestao = "encomendas";
 var semanaFolha = null;
 var porPublicar = false;
+var soVagas = false;         /* por publicar ha so a contagem de vagas, que vai sozinha */
 var pilha = [];              /* dialogos abertos, do mais antigo para o mais recente */
 var falhaCarregar = "";      /* "" | "disco" | "rede" | "conteudo" */
 var basePublicada = null;    /* impressao do produtos.json em que as alteracoes locais assentam */
@@ -230,20 +234,77 @@ var escreverCfg = adiar(function () {
     avisar("Não consegui guardar: o armazenamento do navegador está cheio. Publique e retire fotografias pesadas.");
   }
 }, 350);
-function guardarCfg() { porPublicar = true; escreverCfg(); mostrarBotoesPublicar(); }
+function guardarCfg(deVagas) {
+  soVagas = deVagas === true && (!porPublicar || soVagas);
+  porPublicar = true; escreverCfg(); mostrarBotoesPublicar();
+}
 /* Uma encomenda que nao ficou gravada nao pode passar por registada. */
 function guardarEnc() {
-  if (guardar(CHAVE_ENC, ENCOMENDAS)) return true;
+  if (guardar(CHAVE_ENC, ENCOMENDAS)) {
+    guardar(CHAVE_APAGADAS, APAGADAS);
+    acertarVagas();
+    copiarDaquiAPouco();
+    return true;
+  }
   avisar("ATENÇÃO: a encomenda não ficou guardada, a memória deste navegador está cheia. " +
     "Em Definições, publique as fotografias e descarte as alterações locais.");
   return false;
 }
 function registarEncomenda(e) {
   if (ENCOMENDAS.some(function (x) { return x.id === e.id; })) { avisar("Esta encomenda já estava registada."); return false; }
+  e.mudou = Date.now();
+  delete APAGADAS[e.id];
   ENCOMENDAS.push(e);
   if (!guardarEnc()) { ENCOMENDAS.pop(); return false; }
   avisar("Encomenda registada.");
   return true;
+}
+function apagarEncomendas(quais) {
+  var agora = Date.now();
+  ENCOMENDAS = ENCOMENDAS.filter(function (x) {
+    if (!quais(x)) return true;
+    APAGADAS[x.id] = agora;
+    return false;
+  });
+  guardarEnc();
+}
+/* O que o cliente envia foi escrito no telemovel dele: antes de registar compara-se
+   com os precos, as datas e os limites da loja. */
+function duvidas(e) {
+  var d = [], dia = deIso(e.data), somas = {};
+  if (e.data < iso(new Date())) d.push("A data, " + porExtenso(dia, true) + ", já passou.");
+  else if (dia.getDay() !== diaEntrega()) d.push("A data, " + porExtenso(dia, true) + ", não é um dia de fornada.");
+  else if ((CFG.loja.diasBloqueados || []).indexOf(e.data) >= 0) d.push("Fechou a data de " + porExtenso(dia) + ".");
+  else if (estaCheia(e.data)) d.push("Marcou a fornada de " + porExtenso(dia) + " como cheia.");
+  else if (new Date() > fecho(dia)) d.push("As encomendas para " + porExtenso(dia) + " já fecharam. Veja a que horas chegou a mensagem.");
+  e.itens.forEach(function (i) {
+    var par = produtoDoItem(i);
+    if (!par) { d.push("“" + i.nome + "” não existe na lista de produtos."); return; }
+    var certo = par.v ? precoVar(par.p, par.v) : num(par.p.preco);
+    if (temPedido(par.p)) {
+      var resto = i.nome.slice(par.p.nome.length + 2), tam = tamanhosDe(par.p).filter(function (x) { return !x.nome || resto === x.nome || resto.indexOf(x.nome + ",") === 0; })[0];
+      if (!tam) { d.push("“" + i.nome + "” não corresponde a nenhum tamanho da lista."); return; }
+      certo = tam.preco;
+    }
+    if (Math.abs(certo - num(i.preco)) > .005) d.push("“" + i.nome + "” vem a " + eur(num(i.preco)) + " e na loja custa " + eur(certo) + ".");
+    somas[par.p.id] = (somas[par.p.id] || 0) + num(i.qtd);
+  });
+  Object.keys(somas).forEach(function (k) {
+    var p = achar(k, ""), livres = vagas(p, e.data);
+    if (somas[k] > maximoDe(p)) d.push("São " + somas[k] + " de “" + p.nome + "”, e o máximo por encomenda é " + maximoDe(p) + ".");
+    if (somas[k] > livres) d.push("São " + somas[k] + " de “" + p.nome + "”, e para " + curta(dia) + (livres ? " só há " + livres + "." : " já não há vagas."));
+  });
+  return d;
+}
+function registarComCuidado(e, depois) {
+  if (ENCOMENDAS.some(function (x) { return x.id === e.id; })) { avisar("Esta encomenda já estava registada."); return; }
+  var d = duvidas(e);
+  function sim() { if (registarEncomenda(e)) depois(); }
+  if (!d.length) { sim(); return; }
+  dialogoTexto("Confirme antes de registar", '<ul class="duvidas"><li>' + d.map(esc).join("</li><li>") + "</li></ul>" +
+    '<button type="button" class="botao" id="confirma-sim">Registar mesmo assim</button>' +
+    '<button type="button" class="botao linha" data-acao="fechar-dialogo">Não registar</button>');
+  $("#confirma-sim").addEventListener("click", function () { fecharDialogo($("#velo-texto")); sim(); });
 }
 var guardarCarrinho = adiar(function () {
   guardar(CHAVE_CAR, { itens: carrinho, data: dataEscolhida, modo: modoEntrega });
@@ -254,15 +315,19 @@ function arrancar() {
   try {
     local = JSON.parse(localStorage.getItem(CHAVE_CFG) || "null");
     ENCOMENDAS = JSON.parse(localStorage.getItem(CHAVE_ENC) || "[]");
+    APAGADAS = JSON.parse(localStorage.getItem(CHAVE_APAGADAS) || "null") || {};
     var c = JSON.parse(localStorage.getItem(CHAVE_CAR) || "null");
     if (c && c.itens) { carrinho = c.itens; dataEscolhida = c.data || null; modoEntrega = c.modo || modoEntrega; }
   } catch (e) { ENCOMENDAS = []; }
+  largarCestoEnviado();
 
   function pronto() {
     modoEntrega = modoPermitido(modoEntrega);
     desenharSite();
-    if (location.hash === "#gestao") abrirGestao();
-    else verLigacaoTalao();
+    document.documentElement.classList.remove("a-carregar");
+    seguirEndereco();
+    if (!pilha.length) tirarGuarda();
+    if (equipamentoDaLoja()) copiarEncomendas();
   }
   var temLocal = !!(local && local.alterado && local.dados);
   if (temLocal) {
@@ -302,7 +367,7 @@ function igualAoPublicado(j) {
 function largarLocais(j) {
   escreverCfg.cancelar();
   try { localStorage.removeItem(CHAVE_CFG); } catch (e) {}
-  porPublicar = false; divergiu = false; basePublicada = impressao(j);
+  porPublicar = false; soVagas = false; divergiu = false; basePublicada = impressao(j);
   aplicar(j); desenharSite();
   if ($("#painel-gestao").classList.contains("aberto")) desenharGestao();
 }
@@ -325,7 +390,7 @@ function palavraRecolha(maiuscula) {
 
 /* ------------------------------------------------------- 4. site publico */
 function ativos() { return CFG.produtos.filter(function (p) { return p.ativo !== false; }); }
-function variantes(p) { return (p.variantes || []).filter(function (v) { return v.ativo !== false; }); }
+function variantes(p) { return temPedido(p) ? [] : (p.variantes || []).filter(function (v) { return v.ativo !== false; }); }
 function precoVar(p, v) {
   return v.preco === "" || v.preco === null || v.preco === undefined ? num(p.preco) : num(v.preco);
 }
@@ -342,12 +407,98 @@ function nomeCompleto(p, v, meio) {
   var n = String(v.nome || ""), base = String(p.nome || "");
   return base && (n + " ").toLowerCase().indexOf(base.toLowerCase() + " ") === 0 ? n : base + (meio || " · ") + n;
 }
+/* Caixa sortida: uma opcao com "sortida": 6 e uma caixa de 6 pecas que o cliente compoe
+   com os outros sabores. No cesto a chave leva a composicao, "p1|v5|v1:2~v3:4", e o
+   nome diz o que vai la dentro, para a loja nao ter de adivinhar. */
+function pecasSortida(v) { var n = Math.round(num(v && v.sortida)); return n > 1 ? Math.min(n, 60) : 0; }
+function saboresDaCaixa(p) { return variantes(p).filter(function (x) { return !pecasSortida(x); }); }
+function lerComposicao(p, v, texto) {
+  var soma = 0, falhou = false, partes = String(texto || "").split("~").map(function (x) {
+    var m = x.match(/^(.+):(\d+)$/), sabor = m && saboresDaCaixa(p).filter(function (y) { return y.id === m[1]; })[0];
+    if (!sabor) { falhou = true; return null; }
+    soma += +m[2];
+    return { v: sabor, n: +m[2] };
+  });
+  return falhou || soma !== pecasSortida(v) ? null : partes;
+}
+function nomeSortida(p, v, partes) {
+  return nomeCompleto(p, v) + ": " + partes.map(function (x) { return x.n + " " + x.v.nome; }).join(", ");
+}
+
+/* Quantos se podem pedir: por encomenda, e por fornada contando as que a loja ja registou. */
+function maximoDe(p) {
+  var m = Math.round(num(p.maximo)), geral = Math.round(num(CFG.loja.maximoProduto));
+  return m > 0 ? m : geral > 0 ? geral : Infinity;
+}
+function vagas(p, data) {
+  var tecto = Math.round(num(p.porData));
+  if (tecto <= 0 || !data) return Infinity;
+  return Math.max(0, tecto - num(((CFG.loja.reservas || {})[data] || {})[p.id]));
+}
+function juntarAoCesto(chave) {
+  var p = achar(chave.split("|")[0], "");
+  if (!p) return false;
+  var tem = qtdProduto(p), livres = vagas(p, dataEscolhida);
+  if (tem >= livres) { avisar("Para " + curta(deIso(dataEscolhida)) + " só há " + livres + " de " + p.nome + ". Escolha outra data se precisar de mais."); return false; }
+  if (tem >= maximoDe(p)) { avisar("O máximo por encomenda é " + maximoDe(p) + ". Para mais, fale comigo primeiro."); return false; }
+  carrinho[chave] = (carrinho[chave] || 0) + 1;
+  return true;
+}
+/* A contagem sai das encomendas registadas e segue no produtos.json, so com numeros. */
+function acertarVagas() {
+  var hoje = iso(new Date()), conta = {}, novo = {};
+  ENCOMENDAS.forEach(function (e) {
+    if (e.data < hoje) return;
+    e.itens.forEach(function (i) {
+      var par = produtoDoItem(i);
+      if (!par || num(par.p.porData) <= 0) return;
+      conta[e.data] = conta[e.data] || {};
+      conta[e.data][par.p.id] = (conta[e.data][par.p.id] || 0) + num(i.qtd);
+    });
+  });
+  Object.keys(conta).sort().forEach(function (d) {
+    novo[d] = {};
+    Object.keys(conta[d]).sort().forEach(function (k) { novo[d][k] = conta[d][k]; });
+  });
+  if (JSON.stringify(novo) === JSON.stringify(CFG.loja.reservas || {})) return;
+  CFG.loja.reservas = novo;
+  guardarCfg(true);
+  desenharSite();
+  if (soVagas && GITHUB && !PREVISUALIZACAO) publicarSite(false, true);
+}
+
+/* Sinal pedido para aceitar a encomenda, em percentagem do total. */
+function sinal() { var n = num(CFG.loja.sinal); return n > 0 && n <= 100 ? n : 0; }
+function valorSinal(total) { return Math.round(num(total) * sinal()) / 100; }
+
 function faixaPreco(p) {
   var vs = variantes(p);
-  if (!vs.length) return { min: num(p.preco), varios: false };
-  var precos = vs.map(function (v) { return precoVar(p, v); });
+  var precos = temPedido(p) ? tamanhosDe(p).map(function (x) { return x.preco; })
+    : vs.map(function (v) { return precoVar(p, v); });
+  if (!precos.length) return { min: num(p.preco), varios: false };
   var mi = Math.min.apply(null, precos), ma = Math.max.apply(null, precos);
   return { min: mi, varios: ma > mi };
+}
+
+/* Pedido proprio (bolo de aniversario): em vez de quantidades, o cliente escolhe tamanho,
+   massa e recheio e diz o que quer escrito. Segue numa mensagem so dele e o preco final e
+   a loja que o da. As listas sao texto simples, para se mudarem na Gestao. */
+function temPedido(p) { return p.pedido === true; }
+function tamanhosDe(p) {
+  var linhas = String(p.tamanhos || "").split(/\r?\n/).map(function (l) {
+    var m = l.trim().match(/^(.+?)\s*[=:]\s*([\d.,]+)\s*€?$/);
+    return m ? { nome: m[1], preco: num(m[2]) } : l.trim() ? { nome: l.trim(), preco: num(p.preco) } : null;
+  }).filter(Boolean);
+  return linhas.length ? linhas : [{ nome: "", preco: num(p.preco) }];
+}
+function minuscula(x) { x = String(x); return x.charAt(0).toLowerCase() + x.slice(1); }
+/* domingos em que este produto ainda se pode pedir */
+function datasDoPedido(p) {
+  return p.esgotado === true ? [] : datasSelecionaveis().map(iso).filter(function (d) { return servePara(p, d) && vagas(p, d) > 0; });
+}
+/* pedido registado cujo preco a loja ainda nao acertou */
+function porAcertar(e) {
+  return !e.acertado && e.itens.some(function (i) { var par = produtoDoItem(i); return !!par && temPedido(par.p); });
 }
 
 function desenharSite() {
@@ -374,7 +525,8 @@ function desenharSite() {
     noDia(diaFecho()) + " anterior, às " + horaFecho() + "h59, para dar tempo de comprar tudo fresco.";
   $("#passo-3").textContent = "Envia o pedido, eu confirmo por mensagem e combinamos " +
     (haEntrega() ? "a entrega" : "o levantamento") + " e o pagamento" +
-    (L.pagamentos ? " (" + L.pagamentos + ")" : "") + ".";
+    (L.pagamentos ? " (" + L.pagamentos + ")" : "") + "." +
+    (sinal() ? " A encomenda fica aceite com um sinal de " + fmtNum(sinal()) + "%." : "");
   $("#titulo-data").textContent = "Para que " + DIAS[diaEntrega()] + "?";
 
   desenharPilares();
@@ -390,6 +542,7 @@ function desenharSite() {
   desenharTestemunhos();
   dadosEstruturados();
   desenharFaixaLocal();
+  $("#lig-gestao").hidden = !(PREVISUALIZACAO || equipamentoDaLoja());
 }
 
 /* Quem gere a loja ve aqui a sua versao, nao a do publico. Sem este aviso
@@ -481,9 +634,7 @@ function desenharFaixa() {
 }
 
 function qtdProduto(p) {
-  var t = 0;
-  variantes(p).forEach(function (v) { t += carrinho[p.id + "|" + v.id] || 0; });
-  return t;
+  return itensCarrinho().reduce(function (s, i) { return s + (i.produto === p ? i.qtd : 0); }, 0);
 }
 function marcas(o) {
   return (o.novo ? '<span class="etiqueta nova">Nova fornada</span>' : "") +
@@ -524,19 +675,26 @@ function desenharProdutos() {
   $("#lista-produtos").className = "lista" + (comFotos ? "" : " sem-fotos");
   $("#lista-produtos").innerHTML = produtos.map(function (p) {
     var vs = variantes(p), pr = faixaPreco(p), q = qtdProduto(p), aberto = !!abertos[p.id];
-    var disponivel = p.esgotado !== true && servePara(p, dataEscolhida);
+    var disponivel = !motivoFora(p), livres = vagas(p, dataEscolhida), pedido = temPedido(p);
+    if (pedido) { disponivel = datasDoPedido(p).length > 0; livres = Infinity; }
     var h = '<div class="produto' + (vs.length ? " com-sabores" : "") + (aberto ? " aberto" : "") + (disponivel ? "" : " indisponivel") + '">' +
       '<div class="item">' + (comFotos ? caixaFoto(p, "foto") : "") +
       '<div class="item-txt"><h3><button type="button" data-ficha="' + p.id +
       '" title="Ver ficha, ingredientes e alergénios">' + esc(p.nome) + "</button>" +
-      marcas(p) + (prazoProduto(p) ? '<span class="etiqueta prazo">' + prazoProduto(p) + " dias de aviso</span>" : "") + "</h3>" +
+      marcas(p) + (prazoProduto(p) ? '<span class="etiqueta prazo">' + prazoProduto(p) + " dias de aviso</span>" : "") +
+      (livres > 0 && livres <= 3 ? '<span class="etiqueta prazo">' + (livres === 1 ? "Resta 1" : "Restam " + livres) + " a " + esc(curta(deIso(dataEscolhida))) + "</span>" : "") + "</h3>" +
       (p.descricao ? "<p>" + esc(p.descricao) + "</p>" : "") + "</div>" +
       '<div class="item-dir"><div class="preco">' + (pr.varios ? "<small>Desde </small>" : "") + eur(pr.min) +
       (p.unidade ? " <small>/ " + esc(p.unidade) + "</small>" : "") + "</div>";
     if (p.esgotado === true) {
       h += '<span class="esgotado-txt">Esgotado</span>';
+    } else if (pedido) {
+      h += disponivel ? '<button type="button" class="ver" data-pedido="' + esc(p.id) + '">Fazer o pedido</button>'
+        : '<span class="esgotado-txt">Sem datas</span>';
     } else if (!servePara(p, dataEscolhida)) {
       h += '<span class="esgotado-txt">' + (prazoProduto(p) ? "Precisa de " + prazoProduto(p) + " dias" : "Noutra data") + "</span>";
+    } else if (!livres) {
+      h += '<span class="esgotado-txt">Sem vagas a ' + esc(curta(deIso(dataEscolhida))) + "</span>";
     } else if (vs.length) {
       h += '<button type="button" class="ver" data-abrir="' + p.id + '" aria-expanded="' + (aberto ? "true" : "false") + '">' +
         (aberto ? "Fechar" : (q ? q + (q > 1 ? " escolhidos" : " escolhido") : "Ver " + palavras(p).varios)) + "</button>";
@@ -547,12 +705,15 @@ function desenharProdutos() {
     if (vs.length) {
       h += '<div class="sub' + (vs.length < 3 ? " poucos" : "") + '"><p class="dica-sabores"><b>' + esc(p.nome) +
         "</b> Escolha a quantidade de cada " + palavras(p).um + ".</p>" + vs.map(function (v) {
-        return '<div class="sub-linha' + (carrinho[p.id + "|" + v.id] > 0 ? " escolhido" : "") + '">' +
+        var chave = p.id + "|" + v.id, caixa = pecasSortida(v), tem = caixa
+          ? Object.keys(carrinho).some(function (c) { return c.indexOf(chave + "|") === 0 && carrinho[c] > 0; }) : carrinho[chave] > 0;
+        return '<div class="sub-linha' + (tem ? " escolhido" : "") + '">' +
           (comFotos && v.imagem ? caixaFoto(v, "sub-foto", nomeCompleto(p, v, " ")) : "") +
           '<div class="sub-txt"><b>' + esc(v.nome) + "</b>" + marcas(v) +
           (v.descricao ? "<small>" + esc(v.descricao) + "</small>" : "") + "</div>" +
           '<div class="sub-preco">' + eur(precoVar(p, v)) + "</div>" +
-          passo(p.id + "|" + v.id, disponivel, nomeCompleto(p, v, " ")) + "</div>";
+          (caixa ? '<button type="button" class="ver" data-sortida="' + esc(chave) + '"' + (disponivel ? "" : " disabled") + ">" +
+            (tem ? "Juntar outra" : "Escolher") + "</button>" : passo(chave, disponivel, nomeCompleto(p, v, " "))) + "</div>";
       }).join("") + "</div>";
     }
     return h + "</div>";
@@ -646,6 +807,7 @@ function desenharOpcoesEntrega() {
 /* carrinho --------------------------------------------------------------- */
 function motivoFora(p) {
   if (p.esgotado === true) return "está esgotado";
+  if (!vagas(p, dataEscolhida)) return "já não tem vagas nesta data";
   if (servePara(p, dataEscolhida)) return "";
   return prazoProduto(p) ? "precisa de " + prazoProduto(p) + " dias de aviso" : "não se faz nesta data";
 }
@@ -653,12 +815,17 @@ function itensCarrinho() {
   var saida = [];
   ativos().forEach(function (p) {
     var vs = variantes(p), fora = motivoFora(p);
-    if (!vs.length && carrinho[p.id] > 0) {
+    if (!vs.length && !temPedido(p) && carrinho[p.id] > 0) {
       saida.push({ chave: p.id, produto: p, nome: p.nome, preco: num(p.preco), qtd: carrinho[p.id], fora: fora });
     }
     vs.forEach(function (v) {
       var k = p.id + "|" + v.id;
-      if (carrinho[k] > 0) {
+      if (pecasSortida(v)) {
+        Object.keys(carrinho).forEach(function (c) {
+          var partes = c.indexOf(k + "|") === 0 && carrinho[c] > 0 && lerComposicao(p, v, c.slice(k.length + 1));
+          if (partes) saida.push({ chave: c, produto: p, nome: nomeSortida(p, v, partes), preco: precoVar(p, v), qtd: carrinho[c], fora: fora });
+        });
+      } else if (carrinho[k] > 0) {
         saida.push({ chave: k, produto: p, nome: nomeCompleto(p, v), preco: precoVar(p, v), qtd: carrinho[k], fora: fora });
       }
     });
@@ -684,7 +851,8 @@ function desenharResumo() {
     h += '<p class="vazio-resumo">Ainda não escolheu nada. Use o botão + junto a cada produto.</p>';
   } else {
     h += "<ul>" + itens.map(function (i) {
-      return "<li><span>" + esc(i.nome) + (i.fora ? '<small class="fora">' + esc(maius(i.fora)) + "</small>" : "") +
+      var corte = i.nome.indexOf(": ");   /* a composicao de uma caixa sortida vai em letra pequena */
+      return "<li><span>" + (corte < 0 ? esc(i.nome) : esc(i.nome.slice(0, corte)) + '<small class="dentro">' + esc(i.nome.slice(corte + 2)) + "</small>") + (i.fora ? '<small class="fora">' + esc(maius(i.fora)) + "</small>" : "") +
         "</span>" + passo(i.chave, !i.fora, i.nome) + "<b>" + eur(i.preco * i.qtd) + "</b></li>";
     }).join("") + "</ul>" +
       '<button type="button" class="esvaziar" data-acao="esvaziar">Esvaziar</button>';
@@ -697,6 +865,11 @@ function desenharResumo() {
   var d = dataEscolhida ? deIso(dataEscolhida) : null;
   h += '<div class="total"><span>' + (d ? palavraRecolha(true) + " " + esc(noDiaExtenso(d)) : "Escolha a data") +
     "</span><b>" + eur(total()) + "</b></div>";
+  if (sinal()) {
+    h += '<p class="nota-sinal">Para aceitar a encomenda é pedido um sinal de ' + fmtNum(sinal()) + "%" +
+      (itens.length ? ", <b>" + eur(valorSinal(total())) + "</b>" : "") + ". O resto paga-se " +
+      (modoEntrega === "entrega" ? "na entrega" : "no levantamento") + ".</p>";
+  }
   var minimo = num(L.minimoEncomenda);
   if (minimo > 0 && subtotal() > 0 && subtotal() < minimo) {
     h += '<p class="mini" style="margin-top:8px;color:var(--tijolo)">Encomenda mínima de ' + eur(minimo) +
@@ -785,12 +958,36 @@ function focaveis(raiz) {
 }
 /* Os dialogos podem abrir uns por cima dos outros (o talao sobre a gestao).
    A pilha sabe qual esta em cima e a quem devolver o foco. */
+/* O botao "voltar" do telemovel fecha a janela de cima em vez de sair do site: enquanto
+   houver janelas abertas ha uma entrada a mais no historico, a guarda. */
+var guarda = !!(window.history && history.state && history.state.janela), aRecuar = false;
+function porGuarda() {
+  if (guarda || aRecuar) return;
+  try { history.pushState({ janela: true }, ""); guarda = true; } catch (e) {}
+}
+function tirarGuarda() {
+  /* espera um instante: fechar uma janela para abrir outra nao e sair */
+  setTimeout(function () {
+    if (pilha.length || !guarda || aRecuar) return;
+    guarda = false; aRecuar = true;
+    history.back();
+  }, 0);
+}
+window.addEventListener("popstate", function () {
+  if (aRecuar) { aRecuar = false; if (pilha.length) porGuarda(); return; }
+  if (!guarda) return;
+  guarda = false;
+  fecharOdeCima();
+  if (pilha.length) porGuarda();
+});
+
 function abrirDialogo(elem) {
   if (pilha.some(function (x) { return x.elem === elem; })) return;
   pilha.push({ elem: elem, antes: document.activeElement, chave: chaveFoco(document.activeElement) });
   elem.hidden = false;
   elem.classList.add("aberto");
   document.body.classList.add("travado");
+  porGuarda();
   var alvo = elem.querySelector('[aria-selected="true"]') || focaveis(elem)[0];
   if (alvo) alvo.focus();
 }
@@ -803,6 +1000,7 @@ function fecharDialogo(elem) {
   if (!pilha.length) {
     document.body.classList.remove("travado");
     document.body.classList.remove("a-imprimir");
+    tirarGuarda();
   }
   var alvo = document.contains(reg.antes) ? reg.antes : (reg.chave ? $(reg.chave) : null);
   if (alvo && alvo.focus) alvo.focus({ preventScroll: true });
@@ -852,6 +1050,121 @@ function mostrarLupa(pos) {
   $$(".lupa-passo").forEach(function (b) { b.hidden = n < 2; });
 }
 
+/* ---- pedido proprio ---- */
+var pedidoAberto = null;
+function escolhas(titulo, nome, valores, marcado) {
+  if (!valores.length) return "";
+  return '<fieldset class="escolhas"><legend>' + esc(titulo) + "</legend>" + valores.map(function (v, i) {
+    return '<label class="ficha-escolha"><input type="radio" name="' + nome + '" value="' + i + '"' + (i === marcado ? " checked" : "") + "><span>" + v + "</span></label>";
+  }).join("") + "</fieldset>";
+}
+function abrirPedido(idProduto) {
+  var p = achar(idProduto, "");
+  if (!p) return;
+  var datas = datasDoPedido(p), tams = tamanhosDe(p), consente = $("#f-consente").checked;
+  if (!datas.length) return;
+  pedidoAberto = p;
+  function campo(rot, idc, tipo, extra, dica, valor) {
+    return '<label class="campo"><span>' + rot + '</span><input type="' + tipo + '" id="' + idc + '" ' + extra + ' value="' + esc(valor || "") + '">' +
+      (dica ? '<span class="mini">' + dica + "</span>" : "") + "</label>";
+  }
+  dialogoTexto(p.nome, '<form id="form-pedido" novalidate>' +
+    (tams[0].nome ? escolhas("Para quantas pessoas", "pd-tamanho", tams.map(function (x) { return esc(x.nome) + ", desde " + eur(x.preco).replace(/,00(?=\D|$)/, ""); }), 0) : "") +
+    escolhas("Massa", "pd-massa", lista(p.massas).map(esc), -1) +
+    escolhas("Recheio", "pd-recheio", lista(p.recheios).map(esc), -1) +
+    campo("O que escrever no bolo", "pd-dizeres", "text", 'maxlength="30"', "Opcional, até 30 letras") +
+    campo("Tema ou cores", "pd-tema", "text", 'maxlength="120"', "Opcional. Pode juntar uma fotografia na conversa do WhatsApp") +
+    campo("Alergias", "pd-alergias", "text", 'maxlength="120"', "Se não houver, deixe vazio") +
+    '<label class="campo"><span>Para que ' + DIAS[diaEntrega()] + '</span><select id="pd-data">' + datas.map(function (d) {
+      return '<option value="' + d + '"' + (d === dataEscolhida ? " selected" : "") + ">" + esc(maius(porExtenso(deIso(d)))) + "</option>";
+    }).join("") + "</select></label>" +
+    campo("Nome", "pd-nome", "text", 'autocomplete="name" placeholder="Como se chama"', "", $("#f-nome").value) +
+    campo("Telemóvel", "pd-tel", "tel", 'autocomplete="tel" inputmode="tel" placeholder="9xx xxx xxx"', "", $("#f-tel").value) +
+    '<label class="consente"><input type="checkbox" id="pd-consente"' + (consente ? " checked" : "") + "><span>Autorizo que o meu nome e contacto sejam usados apenas para tratar deste pedido.</span></label>" +
+    '<p class="nota-sinal">O preço final é confirmado por mensagem.' + (sinal() ? " O pedido fica aceite com um sinal de " + fmtNum(sinal()) + "%." : "") + "</p>" +
+    '<p class="erro" id="pd-erro" role="alert"></p>' +
+    '<button type="submit" class="botao">' + (temWhatsapp() ? "Pedir pelo WhatsApp" : "Copiar o pedido") + "</button></form>");
+}
+function enviarPedido() {
+  var p = pedidoAberto, massas = lista(p.massas), recheios = lista(p.recheios), tams = tamanhosDe(p);
+  function erro(texto, campo) { $("#pd-erro").textContent = texto; if (campo && $(campo)) $(campo).focus(); }
+  function qual(nome) { var x = $('input[name="' + nome + '"]:checked'); return x ? +x.value : -1; }
+  function valor(idc) { return $(idc).value.trim(); }
+  var tam = tams[Math.max(0, qual("pd-tamanho"))], massa = massas[qual("pd-massa")], recheio = recheios[qual("pd-recheio")];
+  erro("");
+  if (massas.length && !massa) return erro("Escolha a massa.", 'input[name="pd-massa"]');
+  if (recheios.length && !recheio) return erro("Escolha o recheio.", 'input[name="pd-recheio"]');
+  if (datasDoPedido(p).indexOf(valor("#pd-data")) < 0) return erro("Essa data já fechou. Escolha outra.", "#pd-data");
+  if (!valor("#pd-nome")) return erro("Falta o nome.", "#pd-nome");
+  if (valor("#pd-tel").replace(/\D/g, "").length < 9) return erro("O telemóvel parece incompleto.", "#pd-tel");
+  if (!$("#pd-consente").checked) return erro("Falta autorizar o uso do nome e do contacto para tratar do pedido.", "#pd-consente");
+  var partes = [tam.nome, massa ? "massa de " + minuscula(massa) : "", recheio ? "recheio de " + minuscula(recheio) : ""].filter(Boolean);
+  var base = {
+    nome: valor("#pd-nome"), telefone: valor("#pd-tel"), data: valor("#pd-data"), modo: "levantamento", morada: "", taxa: 0,
+    notas: [["Escrever no bolo", "#pd-dizeres"], ["Tema ou cores", "#pd-tema"], ["Alergias", "#pd-alergias"]]
+      .map(function (x) { return valor(x[1]) ? x[0] + ": " + valor(x[1]) : ""; }).filter(Boolean).join("\n"),
+    itens: [{ id: p.id, nome: p.nome + (partes.length ? ": " + partes.join(", ") : ""), preco: tam.preco, qtd: 1 }]
+  };
+  var codigo = codificar(paraCompacto(base));
+  var e = Object.assign({}, base, { id: hashCurto(codigo), codigo: codigo, total: tam.preco, estado: "nova", criado: new Date().toISOString() });
+  var texto = textoEncomenda(e), w = temWhatsapp(), url = "https://wa.me/" + w + "?text=" + encodeURIComponent(texto);
+  ultimaEncomenda = e;
+  /* quem encomendar mais alguma coisa nao volta a escrever o nome */
+  $("#f-nome").value = base.nome; $("#f-tel").value = base.telefone;
+  if (w) { publicarNoEndpoint(e, texto); window.open(url, "_blank", "noopener"); } else copiar(texto);
+  $("#texto-corpo").innerHTML = '<div class="ok-envio" role="status">' + (w ? "Falta carregar em enviar no WhatsApp." : "Pedido copiado. Cole-o numa mensagem para a " + esc(CFG.loja.nome) + ".") +
+    " Respondo com o preço final" + (sinal() ? " e, com o sinal de " + fmtNum(sinal()) + "%, o pedido fica aceite." : ".") + "</div>" +
+    (w ? '<a class="botao linha" href="' + esc(url) + '" target="_blank" rel="noopener">O WhatsApp não abriu? Toque aqui</a>' : "") + botoesDepois() +
+    '<button type="button" class="botao" data-acao="fechar-dialogo">Voltar aos produtos</button>';
+}
+
+/* ---- compor uma caixa sortida ---- */
+var caixa = null;   /* { p, v, qtd: { idSabor: n } } */
+function abrirCaixa(chave) {
+  var k = chave.split("|"), p = achar(k[0], ""), v = achar(k[0], k[1]);
+  if (!p || !v || !pecasSortida(v)) return;
+  caixa = { p: p, v: v, qtd: {} };
+  dialogoTexto(v.nome, "");
+  desenharCaixa();
+  var b = $("#texto-corpo button:not(:disabled)");
+  if (b) b.focus();
+}
+function pecasNaCaixa() { return Object.keys(caixa.qtd).reduce(function (s, k) { return s + caixa.qtd[k]; }, 0); }
+function desenharCaixa() {
+  var n = pecasSortida(caixa.v), tem = pecasNaCaixa(), faltam = n - tem;
+  $("#texto-corpo").innerHTML = '<p class="caixa-conta" role="status"><b>' + tem + " de " + n + "</b> " +
+    (faltam > 1 ? "Faltam " + faltam + "." : faltam === 1 ? "Falta 1." : "A caixa está completa.") + "</p>" +
+    '<div class="caixa-lista">' + saboresDaCaixa(caixa.p).map(function (x) {
+      var q = caixa.qtd[x.id] || 0;
+      return '<div class="caixa-linha"><span><b>' + esc(x.nome) + "</b>" + (x.descricao ? "<small>" + esc(x.descricao) + "</small>" : "") + "</span>" +
+        '<div class="passo' + (q ? "" : " zero") + '"><button type="button" data-cx="-' + esc(x.id) + '" aria-label="Menos ' + esc(x.nome) + '"' + (q ? "" : " disabled") + ">&minus;</button>" +
+        "<b>" + q + '</b><button type="button" data-cx="+' + esc(x.id) + '" aria-label="Mais ' + esc(x.nome) + '"' + (faltam ? "" : " disabled") + ">+</button></div></div>";
+    }).join("") + "</div>" +
+    '<button type="button" class="botao" data-acao="juntar-caixa"' + (faltam ? " disabled" : "") + ">Juntar à encomenda, " + eur(precoVar(caixa.p, caixa.v)) + "</button>" +
+    '<button type="button" class="botao linha" data-acao="caixa-por-mim">Um pouco de tudo</button>';
+}
+function mexerNaCaixa(ordem) {
+  var k = ordem.slice(1), q = (caixa.qtd[k] || 0) + (ordem.charAt(0) === "+" ? 1 : -1);
+  if (q < 0 || (ordem.charAt(0) === "+" && pecasNaCaixa() >= pecasSortida(caixa.v))) return;
+  caixa.qtd[k] = q;
+  desenharCaixa();
+}
+function caixaPorMim() {
+  var sabores = saboresDaCaixa(caixa.p), n = pecasSortida(caixa.v);
+  caixa.qtd = {};
+  for (var i = 0; i < n && sabores.length; i++) { var k = sabores[i % sabores.length].id; caixa.qtd[k] = (caixa.qtd[k] || 0) + 1; }
+  desenharCaixa();
+}
+function juntarCaixa() {
+  if (pecasNaCaixa() !== pecasSortida(caixa.v)) return;
+  var chave = caixa.p.id + "|" + caixa.v.id + "|" + saboresDaCaixa(caixa.p).filter(function (x) { return caixa.qtd[x.id] > 0; })
+    .map(function (x) { return x.id + ":" + caixa.qtd[x.id]; }).join("~");
+  if (!juntarAoCesto(chave)) return;
+  guardarCarrinho(); desenharProdutos(); desenharResumo();
+  fecharDialogo($("#velo-texto"));
+  avisar("Caixa junta à encomenda.");
+}
+
 function alergeniosDe(p, v) {
   return lista(p.alergenios).concat(v ? lista(v.alergenios) : []).filter(function (a, i, todos) {
     return todos.map(function (x) { return x.toLowerCase(); }).indexOf(a.toLowerCase()) === i;
@@ -877,6 +1190,11 @@ function abrirFicha(idProduto) {
       " Se tem alergias, pergunte antes de encomendar.</p>") +
     (al.length ? '<div class="alergenios"><span class="alergenio">' + al.map(esc).join('</span><span class="alergenio">') + "</span></div>" : "") +
     '<p class="mini" style="margin-top:8px">' + AVISO_COZINHA + "</p></div>";
+  if (temPedido(p) && tamanhosDe(p)[0].nome) {
+    h += '<div class="ficha-bloco"><h4>Tamanhos</h4><ul style="margin:0;padding-left:18px">' + tamanhosDe(p).map(function (x) {
+      return "<li>" + esc(x.nome) + ", desde " + eur(x.preco) + "</li>";
+    }).join("") + "</ul></div>";
+  }
   if (p.conservacao) h += '<div class="ficha-bloco"><h4>Conservação</h4><p>' + esc(p.conservacao) + "</p></div>";
   if (prazoProduto(p)) {
     h += '<div class="ficha-bloco"><h4>Aviso prévio</h4><p>Este produto precisa de ' + prazoProduto(p) +
@@ -902,7 +1220,7 @@ function textoPrivacidade() {
   return "<p>Quando faz uma encomenda, " + esc(L.nome) + " recebe o seu nome, o seu telemóvel, a data, os produtos e as " +
     "notas que escrever. Servem só para preparar a encomenda e falar consigo sobre ela.</p>" +
     "<p>A mensagem segue pela aplicação que usar (por exemplo o WhatsApp) e fica nessa aplicação e no equipamento de quem " +
-    "gere a loja, até ser apagada." + (String(L.endpoint || "").trim()
+    "gere a loja, que pode guardar uma cópia de segurança privada no GitHub, até ser apagada." + (String(L.endpoint || "").trim()
       ? " Ao carregar em enviar, segue também uma cópia para a caixa de encomendas da loja." : "") +
     " Não há conta neste site, nem publicidade, nem estatísticas de visitas.</p>" +
     "<p>Os produtos que escolhe ficam guardados no seu navegador, para não os perder se sair da página.</p>" +
@@ -941,6 +1259,12 @@ function validar() {
   if (!itens.length) return erro("Escolha pelo menos um produto.");
   var fora = itens.filter(function (i) { return i.fora; });
   if (fora.length) return erro("“" + fora[0].nome + "” " + fora[0].fora + ". Retire-o ou escolha outra data.");
+  var demais = ativos().map(function (p) {
+    var q = qtdProduto(p), livres = vagas(p, dataEscolhida);
+    if (q > livres) return "Para " + curta(deIso(dataEscolhida)) + " só há " + livres + " de " + p.nome + ". Reduza a quantidade ou escolha outra data.";
+    return q > maximoDe(p) ? "O máximo de " + p.nome + " por encomenda é " + maximoDe(p) + ". Para mais, fale comigo primeiro." : "";
+  }).filter(Boolean)[0];
+  if (demais) return erro(demais);
   var minimo = num(L.minimoEncomenda);
   if (minimo > 0 && subtotal() < minimo) return erro("A encomenda mínima é de " + eur(minimo) + ".");
   if (!$("#f-nome").value.trim()) return erro("Falta o nome.", "#f-nome");
@@ -986,7 +1310,10 @@ function textoEncomenda(e) {
   t += "Itens:\n";
   e.itens.forEach(function (i) { t += "- " + i.qtd + " x " + i.nome + " (" + eur(i.preco) + ")\n"; });
   if (num(e.taxa) > 0) t += "Entrega: " + eur(num(e.taxa)) + "\n";
-  t += "Total: " + eur(num(e.total)) + "\n";
+  var falta = porAcertar(e);
+  t += (falta ? "Total a partir de: " : "Total: ") + eur(num(e.total)) + "\n";
+  if (falta) t += "Preço final por confirmar.\n";
+  else if (sinal()) t += "Sinal para aceitar (" + fmtNum(sinal()) + "%): " + eur(valorSinal(e.total)) + "\n";
   t += "Notas: " + (e.notas || "-") + "\n";
   t += "Talão: " + enderecoBase() + "#enc=" + e.codigo + "\n";
   return t;
@@ -1002,20 +1329,40 @@ function enviarEncomenda(acao) {
   if (acao === "copiar" || !w) {
     copiar(texto);
     mostrarPosEnvio("Encomenda copiada. Cole-a numa mensagem para a " + esc(CFG.loja.nome) +
-      ". Só fica confirmada depois da minha resposta.");
+      ". " + soFicaAceite());
+    lembrarCestoEnviado();
     return;
   }
   publicarNoEndpoint(e, texto);
   var url = "https://wa.me/" + w + "?text=" + encodeURIComponent(texto);
   window.open(url, "_blank", "noopener");
-  mostrarPosEnvio("Falta carregar em enviar no WhatsApp. A encomenda só fica confirmada depois da minha resposta.",
+  lembrarCestoEnviado();
+  mostrarPosEnvio("Falta carregar em enviar no WhatsApp. " + soFicaAceite(),
     '<a class="botao linha" href="' + esc(url) + '" target="_blank" rel="noopener">O WhatsApp não abriu? Toque aqui</a>');
 }
+function soFicaAceite() {
+  return "A encomenda só fica aceite depois da minha resposta" + (sinal() ? " e do sinal de " + fmtNum(sinal()) + "%." : ".");
+}
+function botoesDepois() {
+  return '<button type="button" class="botao linha" data-acao="talao-cliente">Ver o meu talão</button>' +
+    '<button type="button" class="botao linha" data-acao="calendario">Juntar ao calendário</button>';
+}
 function mostrarPosEnvio(msg, extra) {
-  $("#pos-envio").innerHTML = '<div class="ok-envio" role="status">' + msg + "</div>" + (extra || "") +
-    '<button type="button" class="botao linha" data-acao="talao-cliente">Ver o meu talão</button>' +
-    '<button type="button" class="botao linha" data-acao="calendario">Juntar ao calendário</button>' +
-    '<button type="button" class="botao linha" data-acao="outra-encomenda">Fazer outra encomenda</button>';
+  $("#pos-envio").innerHTML = '<div class="ok-envio" role="status">' + msg + "</div>" +
+    '<button type="button" class="botao" data-acao="ja-enviei">Já enviei, esvaziar o cesto</button>' + (extra || "") + botoesDepois();
+}
+/* O site nao tem como saber se o cliente carregou em enviar no WhatsApp. Se ele nao disser
+   nada, o cesto que ja seguiu esvazia-se sozinho ao voltar mais tarde. */
+function lembrarCestoEnviado() { guardar(CHAVE_ENVIADO, { quando: Date.now(), cesto: JSON.stringify(carrinho) }); }
+function largarCestoEnviado() {
+  var x = lerGuardado(CHAVE_ENVIADO);
+  if (!x) return false;
+  if (x.cesto !== JSON.stringify(carrinho)) { esquecer(CHAVE_ENVIADO); return false; }
+  if (Date.now() - num(x.quando) < 7200000) return false;
+  esquecer(CHAVE_ENVIADO);
+  carrinho = {};
+  guardarCarrinho();
+  return true;
 }
 /* Copia opcional para um formulario (Formspree, Google Apps Script). Vai como um
    formulario normal, que e o que esses servicos aceitam sem autorizacao previa. */
@@ -1111,11 +1458,13 @@ function descodificar(s) {
   } catch (e) { return null; }
 }
 function paraCompacto(e) {
-  return {
+  var c = {
     n: e.nome, t: e.telefone, d: e.data, m: e.modo, a: e.morada || "", o: e.notas || "",
     x: num(e.taxa) || 0,
     i: e.itens.map(function (i) { return [i.nome, i.qtd, i.preco]; })
   };
+  if (e.acertado) c.f = 1;   /* preco final, ja dado pela loja */
+  return c;
 }
 function deCompacto(c, chave) {
   if (!c || !c.n || !dataValida(c.d) || !Array.isArray(c.i)) return null;
@@ -1127,7 +1476,7 @@ function deCompacto(c, chave) {
   return {
     id: hashCurto(chave || JSON.stringify(c)), codigo: chave || "", nome: String(c.n), telefone: String(c.t || ""),
     data: c.d, modo: c.m === "entrega" ? "entrega" : "levantamento", morada: String(c.a || ""), notas: String(c.o || ""),
-    itens: itens, taxa: num(c.x), total: soma + num(c.x), estado: "nova", criado: new Date().toISOString()
+    itens: itens, taxa: num(c.x), total: soma + num(c.x), acertado: c.f === 1, estado: "nova", criado: new Date().toISOString()
   };
 }
 function enderecoBase() { return location.origin + location.pathname; }
@@ -1150,7 +1499,9 @@ function talaoHTML(e) {
   });
   h += "</table>" + '<div class="tal-soma"><span>Subtotal</span><b>' + eur(sub) + "</b></div>";
   if (num(e.taxa) > 0) h += '<div class="tal-soma"><span>Entrega</span><b>' + eur(num(e.taxa)) + "</b></div>";
-  h += '<div class="tal-soma total"><span>Total</span><b>' + eur(num(e.total) || sub + num(e.taxa)) + "</b></div>";
+  h += '<div class="tal-soma total"><span>' + (porAcertar(e) ? "A partir de" : "Total") + "</span><b>" + eur(num(e.total) || sub + num(e.taxa)) + "</b></div>";
+  if (porAcertar(e)) h += '<div class="tal-notas">Preço final por confirmar.' + (sinal() ? " Sinal de " + fmtNum(sinal()) + "% desse preço." : "") + "</div>";
+  else if (sinal()) h += '<div class="tal-soma"><span>Sinal de ' + fmtNum(sinal()) + "%</span><b>" + eur(valorSinal(num(e.total) || sub + num(e.taxa))) + "</b></div>";
   if (e.notas && e.notas !== "-") h += '<div class="tal-notas">' + esc(e.notas) + "</div>";
   h += '<div class="tal-rodape">' + esc(L.nome) + (L.zona ? "<br>" + esc(L.zona) : "") +
     (L.pagamentos ? "<br>" + esc(L.pagamentos) : "") + "<br>Não serve de fatura</div></div>";
@@ -1163,8 +1514,7 @@ function abrirTalao(e, dono) {
     '<button type="button" class="bt forte" data-acao="imprimir-talao">Imprimir talão</button>' +
     '<button type="button" class="bt" data-acao="copiar-ligacao">Copiar ligação</button>';
   if (dono && jaTem) h += '<span class="bt">Já está registada</span>';
-  else if (dono && daLoja()) h += '<button type="button" class="bt" data-acao="registar-enc">Registar na gestão</button>';
-  else if (dono) h += '<button type="button" class="bt" data-acao="sou-da-loja">Sou da loja</button>';
+  else if (dono && equipamentoDaLoja()) h += '<button type="button" class="bt" data-acao="registar-enc">Registar na gestão</button>';
   h += "</div>";
   talaoAberto = e;
   $("#conteudo-talao").innerHTML = h;
@@ -1175,12 +1525,18 @@ function fecharTalao() {
   if ($("#painel-gestao").classList.contains("aberto")) desenharGestao();
   fecharDialogo($("#painel-talao"));
   talaoAberto = null;
-  if (location.hash.indexOf("#enc=") === 0) history.replaceState(null, "", location.pathname + location.search);
 }
-function verLigacaoTalao() {
-  if (location.hash.indexOf("#enc=") !== 0) return;
-  var bruto = location.hash.slice(5);
-  var e = deCompacto(descodificar(bruto), bruto);
+/* #gestao e #enc=... abrem janelas. O endereco limpa-se logo, para o "voltar" nao as reabrir. */
+function seguirEndereco() {
+  var h = location.hash;
+  if (h !== "#gestao" && h.indexOf("#enc=") !== 0) {
+    var sec = /^#[a-z-]+$/.test(h) && $(h);
+    if (sec) sec.scrollIntoView({ block: "start" });
+    return;
+  }
+  try { history.replaceState(history.state, "", location.pathname + location.search); } catch (e) {}
+  if (h === "#gestao") { if (talaoAberto) fecharTalao(); abrirGestao(); return; }
+  var bruto = h.slice(5), e = deCompacto(descodificar(bruto), bruto);
   if (!e) { avisar("Esta ligação de encomenda não é válida."); return; }
   abrirTalao(e, true);
 }
@@ -1188,13 +1544,17 @@ function verLigacaoTalao() {
 /* -------------------------------------------------------------- 8. gestao */
 /* O cliente recebe a mesma ligacao do talao que a loja. So nos equipamentos
    onde a gestao ja foi aberta e que aparece o botao de registar. */
-function daLoja() {
-  if (!desbloqueado()) return false;
+/* Um equipamento passa a ser da loja quando se abre nele a Gestao. So a partir dai
+   aparecem a ligacao no rodape e o botao de registar encomendas. */
+function equipamentoDaLoja() {
   try { return localStorage.getItem(CHAVE_LOJA) === "1"; } catch (e) { return false; }
 }
 function entrarComoLoja(depois) {
   function entrar() {
     try { localStorage.setItem(CHAVE_LOJA, "1"); } catch (e) {}
+    $("#lig-gestao").hidden = false;
+    /* pede ao navegador para nao apagar os dados deste site */
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
     depois();
   }
   if (desbloqueado()) entrar(); else pedirPin(entrar);
@@ -1207,7 +1567,6 @@ function abrirGestao() {
 }
 function fecharGestao() {
   fecharDialogo($("#painel-gestao"));
-  if (location.hash === "#gestao") history.replaceState(null, "", location.pathname + location.search);
 }
 function desbloqueado() {
   if (!String(CFG.loja.pin || "").trim()) return true;
@@ -1265,11 +1624,12 @@ function desenharGestao() {
   else h += gestaoDefinicoes();
   $("#conteudo-gestao").innerHTML = h;
   mostrarEnvio();
+  mostrarCopia();
 }
 
 var ESTADOS = ["nova", "confirmada", "paga", "entregue"];
 function gestaoEncomendas() {
-  var h = '<div class="cartao"><h3>Registar encomenda recebida</h3>' +
+  var h = '<div class="aviso" id="estado-copia" role="status" hidden></div><div class="cartao"><h3>Registar encomenda recebida</h3>' +
     '<p class="mini">Cole aqui a mensagem que o cliente enviou e carregue em juntar. ' +
     "Se a mensagem trouxer a ligação do talão, basta abri-la e registar com um toque.</p>" +
     '<textarea id="colar-enc" rows="5" placeholder="Encomenda Li Bakes&#10;Nome: ...&#10;Telefone: ...&#10;Levantamento: ... [2027-01-10]&#10;Itens:&#10;- 2 x Cookies (9,00 €)"></textarea>' +
@@ -1282,6 +1642,7 @@ function gestaoEncomendas() {
   var hoje = iso(new Date());
   var futuras = datas.filter(function (k) { return k >= hoje; }), passadas = datas.filter(function (k) { return k < hoje; });
   h += '<div class="cartao"><h3>Por levantar</h3>' +
+    (sinal() ? '<p class="mini">Nova: falta o sinal. Confirmada: o sinal chegou. Paga: está tudo pago.</p>' : "") +
     (futuras.length ? futuras.map(function (k) { return blocoDia(k, mapa[k]); }).join("") : '<p class="mini">Nada por levantar.</p>') + "</div>";
   if (passadas.length) {
     h += '<details class="cartao"><summary>Semanas anteriores (' + passadas.length + ")</summary>" +
@@ -1289,12 +1650,44 @@ function gestaoEncomendas() {
   }
   return h;
 }
+function acertarPreco(e) {
+  var item = e.itens.filter(function (i) { var par = produtoDoItem(i); return !!par && temPedido(par.p); })[0];
+  if (!item) return;
+  dialogoTexto("Preço final", '<form id="form-preco"><p>' + esc(item.nome) + "</p>" + (e.notas ? '<p class="mini" style="white-space:pre-line">' + esc(e.notas) + "</p>" : "") +
+    '<label class="campo"><span>Preço final, em euros</span><input type="text" inputmode="decimal" id="f-preco" value="' + esc(fmtNum(item.preco)) + '"></label>' +
+    '<p class="erro" id="erro-preco" role="alert"></p><button type="submit" class="botao">Guardar</button></form>');
+  $("#f-preco").focus(); $("#f-preco").select();
+  $("#form-preco").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = num($("#f-preco").value);
+    if (!(v > 0)) { $("#erro-preco").textContent = "Escreva o preço, por exemplo 65."; return; }
+    item.preco = v;
+    e.total = e.itens.reduce(function (s, i) { return s + num(i.preco) * num(i.qtd); }, 0) + num(e.taxa);
+    e.acertado = true; e.mudou = Date.now(); e.codigo = codificar(paraCompacto(e));
+    if (!guardarEnc()) return;
+    fecharDialogo($("#velo-texto")); desenharGestao();
+    avisar(sinal() ? "Preço guardado. Já pode pedir o sinal." : "Preço guardado.");
+  });
+}
+function resposta(e, est) {
+  var ola = "Olá " + String(e.nome).split(" ")[0] + ", ", dia = porExtenso(deIso(e.data)), tot = num(e.total);
+  var falta = Math.round((tot - valorSinal(tot)) * 100) / 100;
+  if (est === "nova" && sinal()) {
+    return ola + "recebi a sua encomenda para " + dia + ". Total: " + eur(tot) + ". Para a aceitar peço um sinal de " +
+      fmtNum(sinal()) + "%, " + eur(valorSinal(tot)) + ". Assim que o receber, confirmo.";
+  }
+  if (est === "confirmada" && sinal()) {
+    return ola + "recebi o sinal e a sua encomenda para " + dia + " está confirmada. Total: " + eur(tot) + ", falta pagar " + eur(falta) + ".";
+  }
+  return ola + "a sua encomenda para " + dia + " está confirmada" + (est === "paga" ? " e paga" : "") + ". Total: " + eur(tot) + ".";
+}
 function blocoDia(k, deste) {
   var tot = deste.reduce(function (s, e) { return s + num(e.total); }, 0);
   return '<div class="etiqueta-data">' + esc(maius(porExtenso(deIso(k)))) + " &middot; " + deste.length +
     " encomenda" + (deste.length > 1 ? "s" : "") + " &middot; " + eur(tot) + "</div>" + deste.map(function (e) {
     var est = ESTADOS.indexOf(e.estado) >= 0 ? e.estado : "nova", tel = numeroCompleto(e.telefone);
-    return '<div class="enc"><div><div class="quem">' + esc(e.nome) + "</div>" +
+    var falta = porAcertar(e);
+    return '<div class="enc"><div><div class="quem">' + esc(e.nome) + (falta ? ' <span class="etiqueta prazo">Preço por acertar</span>' : "") + "</div>" +
       '<div class="det">' + esc(e.telefone) + " &middot; " +
       e.itens.map(function (i) { return num(i.qtd) + " &times; " + esc(i.nome); }).join(", ") +
       (e.modo === "entrega" ? " &middot; entrega" : "") + "</div>" +
@@ -1304,9 +1697,9 @@ function blocoDia(k, deste) {
       '<div class="bts" style="justify-content:flex-end;margin-top:6px">' +
       '<select class="estado ' + est + '" data-sel="estado" data-id="' + esc(e.id) + '" aria-label="Estado da encomenda de ' + esc(e.nome) + '">' +
       ESTADOS.map(function (s) { return '<option value="' + s + '"' + (s === est ? " selected" : "") + ">" + maius(s) + "</option>"; }).join("") + "</select>" +
-      (tel.length >= 11 ? '<a class="bt" target="_blank" rel="noopener" href="https://wa.me/' + tel + "?text=" +
-        encodeURIComponent("Olá " + String(e.nome).split(" ")[0] + ", a sua encomenda para " + porExtenso(deIso(e.data)) +
-          " está confirmada. Total: " + eur(num(e.total)) + ".") + '">Responder</a>' : "") +
+      (falta ? '<button type="button" class="bt forte" data-acao="acertar-preco" data-id="' + esc(e.id) + '">Acertar preço</button>' : "") +
+      (tel.length >= 11 && !falta ? '<a class="bt" target="_blank" rel="noopener" href="https://wa.me/' + tel + "?text=" +
+        encodeURIComponent(resposta(e, est)) + '">' + (est === "nova" && sinal() ? "Pedir sinal" : "Responder") + "</a>" : "") +
       '<button type="button" class="bt" data-acao="ver-talao" data-id="' + esc(e.id) + '">Talão</button>' +
       '<button type="button" class="x" data-acao="apagar-enc" data-id="' + esc(e.id) + '" aria-label="Apagar a encomenda de ' + esc(e.nome) + '">&times;</button>' +
       "</div></div></div>";
@@ -1349,6 +1742,11 @@ function gestaoSemana() {
   else h += nomes.map(function (n) {
     return '<div class="enc"><div class="quem">' + esc(n) + '</div><div class="preco">' + totais[n] + "</div></div>";
   }).join("");
+  pecasPorSabor(deste).forEach(function (x) {
+    h += '<div class="etiqueta-data">' + esc(x.nome) + ", em unidades</div>" + Object.keys(x.conta).sort().map(function (n) {
+      return '<div class="enc"><div class="quem">' + esc(n) + '</div><div class="preco">' + x.conta[n] + "</div></div>";
+    }).join("");
+  });
   h += '<p class="mini" style="margin-top:12px">' + deste.length + " encomenda" + (deste.length === 1 ? "" : "s") +
     " &middot; " + eur(valor) + "</p></div>";
   return h;
@@ -1386,7 +1784,8 @@ function gestaoProdutos() {
   var h = '<div class="cartao"><h3>Produtos</h3>' +
     '<p class="mini">A fotografia é cortada em quadrado e reduzida automaticamente, por isso pode usar a que saiu do ' +
     "telemóvel. Um produto com sabores ou tamanhos mostra o preço como “desde”. O campo de dias de aviso serve para o que " +
-    "precisar de encomenda antecipada. Enquanto não marcar “alergénios confirmados”, o site diz ao cliente que a lista " +
+    "precisar de encomenda antecipada. O máximo por fornada conta com as encomendas que registar: quando se esgota, o " +
+    "site deixa de aceitar esse produto nessa data (0 é sem limite). Enquanto não marcar “alergénios confirmados”, o site diz ao cliente que a lista " +
     "está por confirmar.</p>";
   CFG.produtos.forEach(function (p, pos) {
     var ehDados = String(p.imagem || "").indexOf("data:") === 0;
@@ -1400,6 +1799,8 @@ function gestaoProdutos() {
       campoNum(p, "preco", "Preço", "0,00") +
       campoTexto(p, "unidade", "Unidade", "Caixa, bolo") +
       campoNum(p, "prazo", "Dias de aviso", "0") +
+      campoNum(p, "maximo", "Máximo por encomenda", String(CFG.loja.maximoProduto || "Sem limite")) +
+      campoNum(p, "porData", "Máximo por fornada", "Sem limite") +
       '<div class="prod-rodape">' +
       '<label class="bt">' + (p.imagem ? "Trocar foto" : "Escolher foto") +
       '<input type="file" accept="image/*" hidden data-sel="foto" data-id="' + esc(p.id) + '"></label>' +
@@ -1416,7 +1817,16 @@ function gestaoProdutos() {
       visto(p.id, "", "novo", !!p.novo, "Nova fornada") +
       visto(p.id, "", "destaque", !!p.destaque, "Mais pedido") +
       visto(p.id, "", "esgotado", !!p.esgotado, "Esgotado") +
-      visto(p.id, "", "alergeniosOk", p.alergeniosOk === true, "Alergénios confirmados") + "</div>";
+      visto(p.id, "", "alergeniosOk", p.alergeniosOk === true, "Alergénios confirmados") +
+      visto(p.id, "", "pedido", temPedido(p), "Pedido próprio") + "</div>";
+    if (temPedido(p)) {
+      h += '<div class="sabores pedido-campos"><p class="mini">O cliente escolhe o tamanho, a massa e o recheio e envia um pedido à parte. O preço final é acertado em Encomendas.</p>' +
+        '<label class="campo-mini largo"><span>Tamanhos e preços, um por linha</span><textarea rows="4" data-prod="' + esc(p.id) + '" data-campo="tamanhos" placeholder="10 pessoas = 50">' +
+        esc(p.tamanhos || "") + "</textarea></label>" +
+        campoTexto(p, "massas", "Massas, separadas por vírgula", "Chocolate, Baunilha", "largo") +
+        campoTexto(p, "recheios", "Recheios, separados por vírgula", "Doce de ovo, Brigadeiro", "largo") + "</div></div></div>";
+      return;
+    }
 
     h += '<div class="sabores"><div class="sabores-topo"><select data-sel="opcoes" data-id="' + esc(p.id) +
       '" aria-label="O que o cliente escolhe neste produto">' + Object.keys(PALAVRAS).map(function (k) {
@@ -1438,6 +1848,8 @@ function gestaoProdutos() {
           '" data-var="' + esc(v.id) + '">Sem foto</button>' : "") +
         '<button type="button" class="x" data-acao="apagar-sabor" data-id="' + esc(p.id) + '" data-var="' + esc(v.id) +
         '" aria-label="Apagar ' + pal.o + pal.um + " " + esc(v.nome) + '">&times;</button>' +
+        '<label class="var-sortida">Caixa sortida: <input type="text" inputmode="numeric" data-prod="' + esc(p.id) + '" data-var="' + esc(v.id) +
+        '" data-campo="sortida" data-num="1" value="' + esc(pecasSortida(v) || "") + '" placeholder="não" aria-label="Peças da caixa sortida ' + esc(v.nome) + '"> peças</label>' +
         campoSabor(p, v, "descricao", "Descrição " + pal.de + pal.um) + campoSabor(p, v, "alergenios", "Alergénios só " + pal.deste + pal.um) + "</div>";
     });
     h += "</div></div></div>";
@@ -1573,7 +1985,9 @@ function gestaoDefinicoes() {
     campo("Local de levantamento", "moradaLevantamento", L.moradaLevantamento, "Aparece ao cliente e no talão") +
     campo("Taxa de entrega", "taxaEntrega", L.taxaEntrega, "0 para não cobrar", "num") +
     campo("Entrega grátis acima de", "entregaGratisAcima", L.entregaGratisAcima, "0 para desligar", "num") +
-    campo("Encomenda mínima", "minimoEncomenda", L.minimoEncomenda, "0 para desligar", "num") + "</div>" +
+    campo("Encomenda mínima", "minimoEncomenda", L.minimoEncomenda, "0 para desligar", "num") +
+    campo("Sinal para aceitar, em %", "sinal", L.sinal, "0 para não pedir sinal", "num") +
+    campo("Máximo de cada produto por encomenda", "maximoProduto", L.maximoProduto, "0 para não limitar. Cada produto pode ter o seu", "num") + "</div>" +
     campo("Formas de pagamento", "pagamentos", L.pagamentos, "Texto livre, aparece no site e no talão") + "</div>";
 
   h += '<div class="cartao"><h3>Obrigações legais</h3>' +
@@ -1610,7 +2024,10 @@ function gestaoDefinicoes() {
     '<button type="button" class="bt perigo" data-acao="descartar-local">Descartar alterações locais</button></div></div>';
 
   h += '<div class="cartao"><h3>Cópia das encomendas</h3>' +
-    '<p class="mini">As encomendas ficam guardadas neste navegador. Guarde uma cópia de vez em quando.</p>' +
+    '<p class="mini">' + (temCopia() ? "A cópia automática está ligada a <b>" + esc(GITHUB.copia) + "</b>, um repositório privado. Se trocar de equipamento, ligue-o " +
+      "com o mesmo repositório e as encomendas voltam."
+      : "As encomendas ficam guardadas só neste navegador, que as pode apagar. Para terem cópia automática, ligue o GitHub em Publicar e indique o repositório das encomendas. " +
+      "Até lá, guarde uma cópia à mão todas as semanas.") + "</p>" +
     '<div class="bts"><button type="button" class="bt" data-acao="exportar-enc">Guardar cópia</button>' +
     '<label class="bt">Juntar cópia<input type="file" accept="application/json,.json" hidden data-sel="importar-enc"></label>' +
     '<button type="button" class="bt perigo" data-acao="limpar-antigas">Apagar encomendas antigas</button></div></div>';
@@ -1706,14 +2123,18 @@ function acaoGestao(a, el) {
     case "importar-enc": {
       var e = interpretar($("#colar-enc").value);
       if (!e) { avisar("Não consegui ler essa mensagem. Precisa pelo menos das linhas Nome e Itens."); return; }
-      if (registarEncomenda(e)) desenharGestao();
+      registarComCuidado(e, desenharGestao);
       break;
     }
     case "apagar-enc":
       confirmar("Apagar esta encomenda?", "Apagar", function () {
-        ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.id !== el.dataset.id; });
-        guardarEnc(); desenharGestao();
+        apagarEncomendas(function (x) { return x.id === el.dataset.id; }); desenharGestao();
       });
+      break;
+
+    case "acertar-preco":
+      alvo = ENCOMENDAS.filter(function (x) { return x.id === el.dataset.id; })[0];
+      if (alvo) acertarPreco(alvo);
       break;
 
     case "ver-talao":
@@ -1736,15 +2157,16 @@ function acaoGestao(a, el) {
       if (talaoAberto) copiar(enderecoBase() + "#enc=" + (talaoAberto.codigo || codificar(paraCompacto(talaoAberto))));
       break;
     case "registar-enc":
-      if (talaoAberto) { registarEncomenda(talaoAberto); abrirTalao(talaoAberto, true); }
-      break;
-    case "sou-da-loja":
-      entrarComoLoja(function () { if (talaoAberto) abrirTalao(talaoAberto, true); });
+      entrarComoLoja(function () {
+        var e = talaoAberto;
+        if (e) registarComCuidado(e, function () { abrirTalao(e, true); });
+      });
       break;
     case "talao-cliente": if (ultimaEncomenda) abrirTalao(ultimaEncomenda, false); break;
     case "calendario": if (ultimaEncomenda) ficheiroCalendario(ultimaEncomenda); break;
 
     case "publicar-site": publicarSite(false); break;
+    case "copiar-ja": copiarEncomendas(); break;
     case "desligar-github":
       confirmar("Desligar este equipamento do GitHub? A chave é apagada daqui e o botão Publicar deixa de funcionar neste navegador.", "Desligar", function () {
         GITHUB = null; esquecer(CHAVE_GITHUB); envio = { fase: "", texto: "" }; desenharGestao();
@@ -1790,8 +2212,7 @@ function acaoGestao(a, el) {
     case "limpar-antigas":
       confirmar("Apagar todas as encomendas de semanas anteriores a hoje?", "Apagar", function () {
         var limite = iso(new Date());
-        ENCOMENDAS = ENCOMENDAS.filter(function (x) { return x.data >= limite; });
-        guardarEnc(); desenharGestao();
+        apagarEncomendas(function (x) { return x.data < limite; }); desenharGestao();
       });
       break;
   }
@@ -1877,7 +2298,13 @@ function montarFolha() {
   var nomes = Object.keys(totais).sort();
   if (!nomes.length) h += "<tr><td>Sem encomendas para esta data.</td><td></td></tr>";
   nomes.forEach(function (n) { h += "<tr><td>" + esc(n) + "</td><td>" + totais[n] + "</td></tr>"; });
-  h += "</table><h2>Encomendas</h2>";
+  h += "</table>";
+  pecasPorSabor(deste).forEach(function (x) {
+    h += "<h2>" + esc(x.nome) + ', em unidades</h2><table class="f-tab">' + Object.keys(x.conta).sort().map(function (n) {
+      return "<tr><td>" + esc(n) + "</td><td>" + x.conta[n] + "</td></tr>";
+    }).join("") + "</table>";
+  });
+  h += "<h2>Encomendas</h2>";
   deste.forEach(function (e) {
     h += '<div class="f-enc"><b><span class="f-caixa"></span>' + esc(e.nome) + "</b> &middot; " + esc(e.telefone) +
       '<div class="f-det">' + e.itens.map(function (i) { return i.qtd + " &times; " + esc(i.nome); }).join(" &middot; ") +
@@ -1889,12 +2316,41 @@ function montarFolha() {
 }
 /* "Bolo de cenoura" nao pode ir buscar os alergenios de um produto chamado "Bolo". */
 function produtoDoItem(i) {
-  var achado = null;
+  var achado = null, nome = String(i.nome);
   CFG.produtos.forEach(function (p) {
-    if (i.nome === p.nome) achado = { p: p, v: null };
-    (p.variantes || []).forEach(function (v) { if (i.nome === nomeCompleto(p, v)) achado = { p: p, v: v }; });
+    if (nome === p.nome || (temPedido(p) && nome.indexOf(p.nome + ": ") === 0)) achado = achado || { p: p, v: null };
+    (p.variantes || []).forEach(function (v) {
+      var n = nomeCompleto(p, v);
+      if (nome === n) achado = { p: p, v: v };
+      else if (pecasSortida(v) && nome.indexOf(n + ": ") === 0) achado = { p: p, v: v, partes: partesDoNome(p, nome.slice(n.length + 2)) };
+    });
   });
   return achado;
+}
+function partesDoNome(p, texto) {
+  return texto.split(/, (?=\d+ )/).map(function (x) {
+    var m = x.match(/^(\d+) (.+)$/), v = m && (p.variantes || []).filter(function (y) { return y.nome === m[2]; })[0];
+    return m ? { n: +m[1], nome: m[2], v: v || null } : null;
+  }).filter(Boolean);
+}
+/* A fornada conta-se em pecas: caixas de um so sabor mais o que vai nas caixas sortidas. */
+function pecasPorSabor(encomendas) {
+  var saida = [];
+  CFG.produtos.forEach(function (p) {
+    var caixaV = (p.variantes || []).filter(pecasSortida)[0], conta = {}, ha = false;
+    if (!caixaV) return;
+    encomendas.forEach(function (e) {
+      e.itens.forEach(function (i) {
+        var par = produtoDoItem(i);
+        if (!par || par.p !== p || !par.v) return;
+        ha = true;
+        if (par.partes) par.partes.forEach(function (x) { conta[x.nome] = (conta[x.nome] || 0) + x.n * num(i.qtd); });
+        else conta[par.v.nome] = (conta[par.v.nome] || 0) + pecasSortida(caixaV) * num(i.qtd);
+      });
+    });
+    if (ha) saida.push({ nome: p.nome, conta: conta });
+  });
+  return saida;
 }
 function montarEtiquetas() {
   var deste = ENCOMENDAS.filter(function (e) { return e.data === semanaFolha; });
@@ -1903,6 +2359,9 @@ function montarEtiquetas() {
   deste.forEach(function (e) {
     e.itens.forEach(function (i) {
       var par = produtoDoItem(i), p = par && par.p, al = p ? alergeniosDe(p, par.v) : [];
+      if (p && par.partes) par.partes.forEach(function (x) {
+        if (x.v) alergeniosDe(p, x.v).forEach(function (y) { if (al.indexOf(y) < 0) al.push(y); });
+      });
       if (!p || !confirmado(p)) porConfirmar[i.nome] = true;
       for (var n = 0; n < num(i.qtd); n++) {
         cartoes.push('<div class="etq"><b>' + esc(CFG.loja.nome) + "</b>" + esc(i.nome) +
@@ -2109,16 +2568,17 @@ function repoProvavel() {
 /* erro com uma frase que se pode mostrar a quem gere a loja */
 function falha(texto) { var e = new Error(texto); e.legivel = true; return e; }
 function falhaDeRede() { var e = falha("Não consegui falar com o GitHub. Verifique a ligação à internet."); e.rede = true; return e; }
-function falhaGithub(estado, resposta) {
+function falhaGithub(estado, resposta, repo) {
   var dito = String((resposta && resposta.message) || ""), e;
   if (estado === 401) e = "A chave do GitHub não é válida ou já acabou. Crie outra nas Definições.";
   else if (estado === 429 || /rate limit/i.test(dito)) e = "O GitHub pediu para esperar. Tente outra vez daqui a uns minutos.";
-  else if (estado === 403) e = "A chave não tem autorização para escrever neste repositório. Ao criá-la, escolha o repositório do site e ponha Contents em Read and write.";
-  else if (estado === 404) e = "Não encontrei o repositório. Confirme o nome, e se a chave foi criada para ele.";
+  else if (estado === 403) e = "A chave não tem autorização para escrever em " + repo + ". Ao criá-la, escolha esse repositório e ponha Contents em Read and write.";
+  else if (estado === 404) e = "Não encontrei o repositório " + repo + ". Confirme o nome, e se a chave foi criada para ele.";
   else if (estado === 409 || estado === 422) e = "O GitHub recusou a alteração. Se alguém publicou ao mesmo tempo, tente outra vez.";
   else if (estado >= 500) e = "O GitHub está com problemas. Tente outra vez daqui a pouco.";
   else e = "O GitHub respondeu com um erro (" + estado + ").";
-  return falha(e);
+  e = falha(e); e.estado = estado;
+  return e;
 }
 function pedirGithub(ligacao, metodo, caminho, corpo) {
   var cabecalhos = { Authorization: "Bearer " + ligacao.chave, Accept: "application/vnd.github+json" };
@@ -2131,7 +2591,7 @@ function pedirGithub(ligacao, metodo, caminho, corpo) {
   }).then(function (r) {
     return r.json().catch(function () { return null; }).then(function (j) {
       clearTimeout(relogio);
-      if (!r.ok) throw falhaGithub(r.status, j);
+      if (!r.ok) throw falhaGithub(r.status, j, ligacao.repo);
       if (!j) throw falhaDeRede();
       return j;
     });
@@ -2162,7 +2622,7 @@ function verRepositorio(ligacao) {
 }
 
 /* Vai tudo num so commit: ou muda tudo, ou nao muda nada. */
-function publicarSite(forcar) {
+function publicarSite(forcar, sozinho) {
   if (envio.fase === "enviar" || envio.fase === "espera") return;
   if (PREVISUALIZACAO) { avisar("Isto é uma pré-visualização, não publica nada. O botão funciona no endereço verdadeiro do site."); return; }
   if (!GITHUB) {
@@ -2211,6 +2671,7 @@ function publicarSite(forcar) {
   }).catch(function (e) {
     if (e.mudou) {
       mudarEnvio("", "");
+      if (sozinho) { soVagas = false; return; }
       confirmar("O site público mudou depois de começar estas alterações, talvez a partir de outro equipamento. Se publicar, o que mudou lá perde-se.",
         "Publicar mesmo assim", function () { publicarSite(true); });
       return;
@@ -2239,7 +2700,8 @@ function envioConcluido(j) {
   else {
     /* entretanto ja se mexeu noutra coisa: fica por publicar, mas a partir da versao nova */
     basePublicada = impressao(j); divergiu = false;
-    guardarCfg(); desenharFaixaLocal();
+    guardarCfg(soVagas); desenharFaixaLocal();
+    if (soVagas) { publicarSite(false, true); return; }
   }
   mostrarEnvio();
   avisar("Publicado. Os clientes já veem as alterações.");
@@ -2283,7 +2745,8 @@ function avisoChave() {
 }
 
 function publicarLigado() {
-  return '<p>Ligado a <b>' + esc(GITHUB.repo) + "</b>." + (dataValida(GITHUB.ate) ? " A chave acaba a " + esc(porExtenso(deIso(GITHUB.ate), true)
+  return '<p>Ligado a <b>' + esc(GITHUB.repo) + "</b>." + (GITHUB.copia ? " Encomendas copiadas para <b>" + esc(GITHUB.copia) + "</b>."
+    : " Sem cópia automática das encomendas: para a ter, desligue e volte a ligar com o repositório das encomendas.") + (dataValida(GITHUB.ate) ? " A chave acaba a " + esc(porExtenso(deIso(GITHUB.ate), true)
     .replace(/^[^,]+, /, "")) + "." : "") + "</p>" +
     '<div class="bts"><button type="button" class="bt forte" data-acao="publicar-site">Publicar</button>' +
     '<button type="button" class="bt" data-acao="desligar-github">Desligar este equipamento</button></div>' +
@@ -2295,14 +2758,18 @@ function ligarGithubHTML() {
   var off = PREVISUALIZACAO ? " disabled" : "";
   return '<div class="ligar"><h4>Ligar ao GitHub, uma só vez</h4>' +
     (PREVISUALIZACAO ? '<p class="por-confirmar">Isto é uma pré-visualização: não cole aqui nenhuma chave. Faça-o no endereço verdadeiro do site.</p>' : "") +
-    '<ol><li>Abra a <a href="https://github.com/settings/personal-access-tokens/new?name=Li%20Bakes%20site&amp;description=Publicar%20a%20partir%20da%20Gest%C3%A3o' +
+    '<ol><li>Crie o <a href="https://github.com/new?name=li-bakes-encomendas&amp;visibility=private&amp;description=C%C3%B3pia%20das%20encomendas" target="_blank" ' +
+    'rel="noopener noreferrer">repositório das encomendas</a>, com a conta da loja. Confirme que está em <b>Private</b> e carregue em <b>Create repository</b>. É lá que fica a cópia automática.</li>' +
+    '<li>Abra a <a href="https://github.com/settings/personal-access-tokens/new?name=Li%20Bakes%20site&amp;description=Publicar%20a%20partir%20da%20Gest%C3%A3o' +
     '&amp;expires_in=365&amp;contents=write" target="_blank" rel="noopener noreferrer">página da chave no GitHub</a>, com a conta da loja. O nome, o prazo de um ano e a permissão já vão preenchidos.</li>' +
-    "<li>Em <b>Repository access</b>, escolha <b>Only select repositories</b> e, na lista, " + (nome ? "<b>" + esc(nome) + "</b>" : "o repositório do site") + ".</li>" +
+    "<li>Em <b>Repository access</b>, escolha <b>Only select repositories</b> e, na lista, os dois: " + (nome ? "<b>" + esc(nome) + "</b>" : "o do site") + " e <b>li-bakes-encomendas</b>.</li>" +
     "<li>Em <b>Permissions</b>, confirme que <b>Contents</b> está em <b>Read and write</b>.</li>" +
     "<li>Carregue em <b>Generate token</b> e copie a chave, que começa por github_pat_.</li>" +
     "<li>Cole-a aqui e carregue em <b>Ligar</b>.</li></ol>" +
     '<form id="form-github" autocomplete="off"><div class="grelha2">' +
     '<label class="campo"><span>Repositório do site</span><input type="text" id="gh-repo" value="' + esc(repo) + '" placeholder="conta/repositório" autocapitalize="off" spellcheck="false"' + off + "></label>" +
+    '<label class="campo"><span>Repositório das encomendas</span><input type="text" id="gh-copia" value="' + (repo ? esc(repo.split("/")[0]) + "/li-bakes-encomendas" : "") +
+    '" placeholder="conta/li-bakes-encomendas" autocapitalize="off" spellcheck="false"' + off + '><span class="mini">Tem de ser privado. Vazio, se não quiser cópia automática.</span></label>' +
     '<label class="campo"><span>Chave</span><input type="password" id="gh-chave" placeholder="github_pat_" autocomplete="off"' + off + "></label>" +
     '<label class="campo"><span>A chave acaba a</span><input type="date" id="gh-ate" value="' + daquiAUmAno + '"' + off + '><span class="mini">Serve para o avisar a tempo. Vazio, se não tiver prazo.</span></label></div>' +
     '<p class="erro" id="gh-erro" role="alert"></p>' +
@@ -2311,10 +2778,16 @@ function ligarGithubHTML() {
 }
 function ligarGithub() {
   var ligacao = { repo: lerRepo($("#gh-repo").value), chave: $("#gh-chave").value.trim(), ate: $("#gh-ate").value };
+  var textoCopia = $("#gh-copia").value.trim();
   function erro(texto, campo) { $("#gh-erro").textContent = texto; if (campo) $(campo).focus(); }
   erro("");
   if (PREVISUALIZACAO) return;
   if (!ligacao.repo) { erro("Escreva o repositório como conta/nome, por exemplo libakes/site.", "#gh-repo"); return; }
+  if (textoCopia) {
+    ligacao.copia = lerRepo(textoCopia);
+    if (!ligacao.copia) { erro("Escreva o repositório das encomendas como conta/nome, ou deixe-o vazio.", "#gh-copia"); return; }
+    if (ligacao.copia.toLowerCase() === ligacao.repo.toLowerCase()) { erro("As encomendas não podem ir para o repositório do site, que é público. Use outro, privado.", "#gh-copia"); return; }
+  }
   if (/^gh[a-z]_/.test(ligacao.chave)) { erro("Essa chave é do tipo antigo, que dá acesso a todos os repositórios da conta. Crie uma pela ligação do passo 1.", "#gh-chave"); return; }
   if (!/^github_pat_\w{10,}$/.test(ligacao.chave)) { erro("Isso não parece uma chave completa. Começa por github_pat_ e é comprida.", "#gh-chave"); return; }
   var b = $("#gh-ligar");
@@ -2323,10 +2796,13 @@ function ligarGithub() {
     /* escrever um pedaco solto, que nao entra no site, e a unica forma de saber se a chave deixa publicar */
     return pedirGithub(ligacao, "POST", "/git/blobs", { content: "Li Bakes", encoding: "utf-8" });
   }).then(function () {
+    return ligacao.copia ? trocarCopia({ repo: ligacao.copia, chave: ligacao.chave }, 3) : null;
+  }).then(function () {
     GITHUB = ligacao;
+    if (ligacao.copia) mudarCopia("ok");
     var ficou = guardar(CHAVE_GITHUB, ligacao);
     desenharGestao();
-    avisar(ficou ? "Ligado. A partir de agora basta carregar em Publicar." : "Ligado, mas só até fechar esta página: o navegador não deixou guardar a chave.");
+    avisar(ficou ? ligacao.copia ? "Ligado. Já pode publicar, e as encomendas têm cópia automática." : "Ligado. A partir de agora basta carregar em Publicar." : "Ligado, mas só até fechar esta página: o navegador não deixou guardar a chave.");
   }).catch(function (e) {
     var texto = e.legivel ? e.message : "Algo correu mal a falar com o GitHub. Tente outra vez.";
     if (!document.contains(b)) { avisar(texto); return; }
@@ -2335,6 +2811,116 @@ function ligarGithub() {
   });
 }
 window.addEventListener("beforeunload", function (ev) { if (envio.fase === "enviar") { ev.preventDefault(); ev.returnValue = ""; } });
+
+/* ------------------------------------- 12c. copia automatica das encomendas */
+/* O navegador pode apagar o que guarda (o Safari fa-lo ao fim de sete dias sem visitas), por
+   isso as encomendas vivem tambem num repositorio privado da loja. Cada alteracao junta as
+   duas listas: serve de copia e poe varios equipamentos de acordo. */
+var FICHEIRO_COPIA = "encomendas.json";
+var copia = { fase: "", texto: "", quando: 0 };   /* fase: "" | copiar | ok | erro */
+var copiaPrivada = "", aCopiar = false, copiarOutraVez = false, relogioCopia = null;
+function temCopia() { return !!(GITHUB && GITHUB.copia) && !PREVISUALIZACAO; }
+function idade(e) { return num(e.mudou) || Date.parse(e.criado) || 0; }
+
+function juntarListas(la) {
+  var todas = {}, apagadas = {}, velhas = Date.now() - 200 * 86400000;
+  [APAGADAS, la.apagadas || {}].forEach(function (m) {
+    Object.keys(m).forEach(function (k) { if (num(m[k]) > velhas) apagadas[k] = Math.max(num(m[k]), apagadas[k] || 0); });
+  });
+  (Array.isArray(la.encomendas) ? la.encomendas : []).concat(ENCOMENDAS).forEach(function (e) {
+    if (!e || !e.id || !dataValida(e.data) || !Array.isArray(e.itens)) return;
+    if (apagadas[e.id] >= idade(e) && apagadas[e.id]) return;
+    if (!todas[e.id] || idade(e) >= idade(todas[e.id])) todas[e.id] = e;
+  });
+  var ordem = {};
+  Object.keys(apagadas).sort().forEach(function (k) { if (!todas[k]) ordem[k] = apagadas[k]; });
+  return { versao: 1, encomendas: Object.keys(todas).sort().map(function (k) { return todas[k]; }), apagadas: ordem };
+}
+function base64DeTexto(s) {
+  var u = bytesDeTexto(s), b = "";
+  for (var i = 0; i < u.length; i += 8192) b += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return btoa(b);
+}
+function confirmarPrivado(ligacao) {
+  if (copiaPrivada === ligacao.repo) return Promise.resolve();
+  return pedirGithub(ligacao, "GET", "").then(function (r) {
+    if (r.private !== true) {
+      throw falha("O repositório " + ligacao.repo + " é público e as encomendas têm nomes e telemóveis. Torne-o privado, em Settings, e tente outra vez.");
+    }
+    copiaPrivada = ligacao.repo;
+  });
+}
+function lerCopia(ligacao) {
+  return pedirGithub(ligacao, "GET", "/contents/" + FICHEIRO_COPIA).then(function (f) {
+    return f.content ? f : pedirGithub(ligacao, "GET", "/git/blobs/" + f.sha).then(function (b) { return { sha: f.sha, content: b.content }; });
+  }).then(function (f) {
+    var dados;
+    try { dados = JSON.parse(new TextDecoder().decode(bytesDeDataURL("," + f.content))); } catch (e) { dados = null; }
+    if (!dados || !Array.isArray(dados.encomendas)) throw falha("O ficheiro " + FICHEIRO_COPIA + " em " + ligacao.repo + " está estragado. Não lhe mexi.");
+    return { sha: f.sha, dados: dados };
+  }, function (e) {
+    if (e.estado === 404) return { sha: "", dados: {} };
+    throw e;
+  });
+}
+function trocarCopia(ligacao, vezes) {
+  return confirmarPrivado(ligacao).then(function () { return lerCopia(ligacao); }).then(function (la) {
+    var junto = juntarListas(la.dados), antes = JSON.stringify(ENCOMENDAS.slice().sort(function (a, b) { return a.id < b.id ? -1 : 1; }));
+    if (antes !== JSON.stringify(junto.encomendas)) {
+      ENCOMENDAS = junto.encomendas; APAGADAS = junto.apagadas;
+      guardar(CHAVE_ENC, ENCOMENDAS); guardar(CHAVE_APAGADAS, APAGADAS);
+      acertarVagas();
+      var foco = document.activeElement;
+      if ($("#painel-gestao").classList.contains("aberto") && /^(encomendas|semana)$/.test(abaGestao) && !(foco && /^(INPUT|TEXTAREA|SELECT)$/.test(foco.tagName))) desenharGestao();
+    }
+    if (la.sha && JSON.stringify(junto) === JSON.stringify(la.dados)) return;
+    var corpo = { message: "Encomendas, " + new Date().toLocaleString("pt-PT"), content: base64DeTexto(JSON.stringify(junto, null, 1)) };
+    if (la.sha) corpo.sha = la.sha;
+    return pedirGithub(ligacao, "PUT", "/contents/" + FICHEIRO_COPIA, corpo).catch(function (e) {
+      /* outro equipamento gravou no mesmo instante: le outra vez e junta */
+      if ((e.estado === 409 || e.estado === 422) && vezes > 1) return trocarCopia(ligacao, vezes - 1);
+      throw e;
+    });
+  });
+}
+function copiarEncomendas() {
+  if (!temCopia()) return;
+  if (aCopiar) { copiarOutraVez = true; return; }
+  aCopiar = true;
+  clearTimeout(relogioCopia);
+  mudarCopia("copiar");
+  trocarCopia({ repo: GITHUB.copia, chave: GITHUB.chave }, 3).then(function () {
+    aCopiar = false;
+    mudarCopia("ok");
+    if (copiarOutraVez) { copiarOutraVez = false; copiarEncomendas(); }
+  }, function (e) {
+    aCopiar = false; copiarOutraVez = false;
+    mudarCopia("erro", e.legivel ? e.message : "Algo correu mal a falar com o GitHub.");
+    relogioCopia = setTimeout(copiarEncomendas, 60000);
+  });
+}
+var copiarDaquiAPouco = adiar(function () { copiarEncomendas(); }, 1200);
+window.addEventListener("online", function () { if (copia.fase === "erro") copiarEncomendas(); });
+
+function mudarCopia(fase, texto) {
+  copia = { fase: fase, texto: texto || "", quando: fase === "ok" ? Date.now() : copia.quando };
+  mostrarCopia();
+}
+function mostrarCopia() {
+  var a = $("#estado-copia"), h;
+  if (!a) return;
+  if (!temCopia()) {
+    h = "<b>As encomendas estão só neste navegador, que as pode apagar.</b> Ligue a cópia automática em Definições, Publicar.";
+  } else if (copia.fase === "erro") {
+    h = "<b>Há encomendas por copiar.</b> " + esc(copia.texto) + ' Estão guardadas aqui e volto a tentar daqui a um minuto. <button type="button" class="bt" data-acao="copiar-ja">Tentar já</button>';
+  } else if (copia.fase === "ok") {
+    var d = new Date(copia.quando);
+    h = "Cópia automática feita às " + d.getHours() + "h" + ("0" + d.getMinutes()).slice(-2) + ".";
+  } else h = "A copiar as encomendas para o GitHub.";
+  a.innerHTML = h;
+  a.classList.toggle("calmo", temCopia() && copia.fase !== "erro");
+  a.hidden = false;
+}
 
 /* -------------------------------------------------------------- 13. eventos */
 function ligarRevelacao() {
@@ -2376,13 +2962,16 @@ function tratarClique(ev) {
       }
     }
   }
-  var el = ev.target.closest("[data-mais],[data-menos],[data-data],[data-abrir],[data-acao],[data-aba],[data-ficha],[data-modo]");
+  var el = ev.target.closest("[data-mais],[data-menos],[data-data],[data-abrir],[data-acao],[data-aba],[data-ficha],[data-modo],[data-sortida],[data-cx],[data-pedido]");
   if (!el) return;
 
   if (el.dataset.ficha) { abrirFicha(el.dataset.ficha); return; }
   if (el.dataset.abrir) { abertos[el.dataset.abrir] = !abertos[el.dataset.abrir]; desenharProdutos(); return; }
+  if (el.dataset.pedido) { abrirPedido(el.dataset.pedido); return; }
+  if (el.dataset.sortida) { abrirCaixa(el.dataset.sortida); return; }
+  if (el.dataset.cx) { mexerNaCaixa(el.dataset.cx); return; }
   if (el.dataset.mais) {
-    carrinho[el.dataset.mais] = (carrinho[el.dataset.mais] || 0) + 1;
+    juntarAoCesto(el.dataset.mais);
     guardarCarrinho(); desenharProdutos(); desenharResumo(); return;
   }
   if (el.dataset.menos) {
@@ -2411,11 +3000,15 @@ function tratarClique(ev) {
     }
     case "ver-privacidade": ev.preventDefault(); dialogoTexto("Os seus dados", textoPrivacidade()); return;
     case "ver-alergenios": ev.preventDefault(); dialogoTexto("Alergénios", textoAlergenios()); return;
-    case "esvaziar": case "outra-encomenda":
-      carrinho = {};
+    case "juntar-caixa": juntarCaixa(); return;
+    case "caixa-por-mim": caixaPorMim(); return;
+    case "esvaziar": case "outra-encomenda": case "ja-enviei":
+      carrinho = {}; esquecer(CHAVE_ENVIADO);
       $("#f-notas").value = "";
       guardarCarrinho(); desenharProdutos(); desenharResumo();
       if (a === "outra-encomenda") $("#produtos").scrollIntoView({ block: "start" });
+      if (a === "ja-enviei") $("#pos-envio").innerHTML = '<div class="ok-envio" role="status">Encomenda enviada. Vou responder-lhe pela mesma conversa.</div>' +
+        botoesDepois() + '<button type="button" class="botao linha" data-acao="outra-encomenda">Fazer outra encomenda</button>';
       return;
     case "recarregar": location.reload(); return;
     case "abrir-gestao": abrirGestao(); return;
@@ -2481,6 +3074,7 @@ document.addEventListener("input", function (ev) {
     if (t.dataset.campo === "preco" && t.dataset.var) alvo.preco = t.value.trim() === "" ? "" : num(t.value);
     else alvo[t.dataset.campo] = t.dataset.num ? num(t.value) : t.value;
     guardarCfg(); guardarSite();
+    if (t.dataset.campo === "porData") acertarVagas();
   } else if (t.dataset.conteudo) {
     var arr = CFG[t.dataset.conteudo] || [];
     if (arr[+t.dataset.indice]) { arr[+t.dataset.indice][t.dataset.campo] = t.value; guardarCfg(); guardarSite(); }
@@ -2521,7 +3115,7 @@ function tratarMudanca(ev) {
     guardarCfg(); desenharSite(); desenharGestao();
   } else if (sel === "estado") {
     alvo = ENCOMENDAS.filter(function (x) { return x.id === t.dataset.id; })[0];
-    if (alvo) { alvo.estado = t.value; guardarEnc(); desenharGestao(); }
+    if (alvo) { alvo.estado = t.value; alvo.mudou = Date.now(); guardarEnc(); desenharGestao(); }
   } else if (sel === "semana") {
     semanaFolha = t.value; desenharGestao();
   } else if (sel === "importar-enc" && t.files && t.files[0]) {
@@ -2534,7 +3128,7 @@ function tratarMudanca(ev) {
         ENCOMENDAS.forEach(function (x) { tidas[x.id] = true; });
         j.forEach(function (x) {
           if (!x || !x.id || tidas[x.id] || !dataValida(x.data) || !Array.isArray(x.itens)) return;
-          tidas[x.id] = true; ENCOMENDAS.push(x); novas++;
+          tidas[x.id] = true; x.mudou = Date.now(); delete APAGADAS[x.id]; ENCOMENDAS.push(x); novas++;
         });
         if (guardarEnc()) avisar(novas === 1 ? "Juntei 1 encomenda." : "Juntei " + novas + " encomendas.");
         desenharGestao();
@@ -2546,11 +3140,13 @@ function tratarMudanca(ev) {
 }
 
 $("#form-encomenda").addEventListener("submit", function (ev) { ev.preventDefault(); enviarEncomenda("enviar"); });
-document.addEventListener("submit", function (ev) { if (ev.target.id === "form-github") { ev.preventDefault(); ligarGithub(); } });
+document.addEventListener("submit", function (ev) { 
+  if (ev.target.id === "form-github") { ev.preventDefault(); ligarGithub(); }
+  if (ev.target.id === "form-pedido") { ev.preventDefault(); enviarPedido(); }
+});
 
 window.addEventListener("hashchange", function () {
-  if (location.hash === "#gestao") { if (talaoAberto) fecharTalao(); abrirGestao(); return; }
-  if (location.hash.indexOf("#enc=") === 0) { verLigacaoTalao(); return; }
+  if (location.hash === "#gestao" || location.hash.indexOf("#enc=") === 0) seguirEndereco();
 });
 
 if (MEDIA_ESTREITA.addEventListener) MEDIA_ESTREITA.addEventListener("change", desenharBarra);
@@ -2574,7 +3170,10 @@ function refrescarDatas() {
 }
 setInterval(refrescarDatas, 600000);
 document.addEventListener("visibilitychange", function () {
-  if (document.visibilityState === "hidden") guardarJa(); else refrescarDatas();
+  if (document.visibilityState === "hidden") { guardarJa(); return; }
+  if (!pilha.length && largarCestoEnviado()) { desenharProdutos(); desenharResumo(); }
+  refrescarDatas();
+  if (Date.now() - copia.quando > 60000 && equipamentoDaLoja()) copiarEncomendas();
 });
 
 ligarRevelacao();
